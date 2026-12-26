@@ -73,7 +73,9 @@ def compute_stats(*, window_hours: int = 24) -> dict:
     if not log:
         return _stats_from_outbound_logs(window_hours)
 
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    from django.utils import timezone as dj_tz
+
+    now = dj_tz.localtime(dj_tz.now()).replace(tzinfo=None)
     cutoff = now - timedelta(hours=window_hours)
 
     sent = bounced = deferred = rejected = 0

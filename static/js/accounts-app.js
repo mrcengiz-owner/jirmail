@@ -95,8 +95,8 @@
                 document.body.style.overflow = 'hidden';
             },
 
-            closeRoleModal: function() {
-                if (this.roleSaving) return;
+            closeRoleModal: function(force) {
+                if (this.roleSaving && !force) return;
                 this.showRoleModal = false;
                 this.roleSaveError = '';
                 this.editAccount = null;
@@ -143,7 +143,8 @@
                     })
                     .then(function(res) {
                         if (res.ok && res.data && res.data.status === 'success') {
-                            self.closeRoleModal();
+                            self.roleSaving = false;
+                            self.closeRoleModal(true);
                             if (window.showToast) window.showToast(res.data.message || 'Yetki güncellendi', 'success');
                             self.refreshAccounts();
                         } else {
@@ -196,7 +197,7 @@
                     })
                     .then(function(data) {
                         if (data.status === 'success') {
-                            self.showAddModal = false;
+                            self.closeAddModal();
                             if (window.showToast) window.showToast('Hesap oluşturuldu: ' + (data.email || ''), 'success');
                             self.refreshAccounts();
                         } else {

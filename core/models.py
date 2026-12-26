@@ -19,7 +19,7 @@ class MailDomain(models.Model):
     dkim_private_key = models.TextField(blank=True, default='')
     dkim_public_key = models.TextField(blank=True, default='')
     spf_record = models.CharField(max_length=255, blank=True, default='')
-    dkim_record = models.CharField(max_length=510, blank=True, default='')
+    dkim_record = models.TextField(blank=True, default='')
     dmarc_record = models.CharField(max_length=255, blank=True, default='')
     verification_status = models.CharField(max_length=20, default='pending', choices=[
         ('pending', 'Beklemede'),
@@ -83,7 +83,11 @@ class MailDomain(models.Model):
         selector = f"mail-{secrets.token_hex(4)}"
         public_key_dns = public_key.replace('-----BEGIN PUBLIC KEY-----', '').replace('-----END PUBLIC KEY-----', '').replace('\n', '')
 
-        self.dkim_private_key = private_key
+        try:
+            from jir_core.field_crypto import encrypt_if_needed
+            self.dkim_private_key = encrypt_if_needed(private_key)
+        except Exception:
+            self.dkim_private_key = private_key
         self.dkim_public_key = public_key
         self.dkim_record = f"{selector}._domainkey.{self.name} IN TXT \"v=DKIM1; k=rsa; p={public_key_dns}\""
         try:
@@ -91,10 +95,11 @@ class MailDomain(models.Model):
             self.spf_record = build_spf_record(f'mail.{self.name}')
         except Exception:
             self.spf_record = f"v=spf1 mx a:mail.{self.name} -all"
-        self.dmarc_record = f"v=DMARC1; p=none; rua=mailto:dmarc@{self.name}; adkim=r; aspf=r"
+        self.dmarc_record = f"v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@{self.name}; adkim=r; aspf=r"
         self.dkim_enabled = True
         self.verification_status = 'pending'
         self.save()
+        self.export_opendkim_key(private_key_pem=private_key, selector=selector)
 
         return {
             'dkim_selector': selector,
@@ -102,6 +107,33 @@ class MailDomain(models.Model):
             'dkim_record': self.dkim_record,
             'dmarc_record': self.dmarc_record
         }
+
+    def export_opendkim_key(self, *, private_key_pem: str = '', selector: str = '') -> str | None:
+        """OpenDKIM milter'ın okuyabilmesi için paylaşılan TLS volume'una PEM anahtarını yazar."""
+        import os
+        import re
+        from pathlib import Path
+
+        try:
+            if not private_key_pem:
+                from jir_core.field_crypto import decrypt_if_needed
+                private_key_pem = decrypt_if_needed(self.dkim_private_key)
+            if not selector and self.dkim_record:
+                m = re.match(r'^([a-zA-Z0-9._-]+)\._domainkey\.', self.dkim_record.strip())
+                selector = m.group(1) if m else ''
+            if not private_key_pem or not selector:
+                return None
+            base_dir = Path(os.getenv('MAIL_TLS_DIR', '/etc/jir-mail/tls')) / 'dkim' / self.name
+            base_dir.mkdir(parents=True, exist_ok=True)
+            key_path = base_dir / f'{selector}.private'
+            key_path.write_text(private_key_pem, encoding='utf-8')
+            try:
+                os.chmod(key_path, 0o640)
+            except OSError:
+                pass
+            return str(key_path)
+        except Exception:
+            return None
 
 
 class MailAccount(models.Model):
@@ -128,6 +160,10 @@ class MailAccount(models.Model):
     ai_model = models.CharField(max_length=128, blank=True, default='')
     ai_api_key = models.CharField(max_length=512, blank=True, default='')
     ai_system_prompt = models.TextField(blank=True, default='')
+
+    totp_enabled = models.BooleanField(default=False, help_text='2FA (TOTP) aktif mi')
+    totp_secret = models.CharField(max_length=255, blank=True, default='', help_text='Şifreli TOTP gizli anahtarı')
+    totp_backup_codes = models.JSONField(default=list, blank=True, help_text='SHA-256 hashli kurtarma kodları')
 
     class Meta:
         ordering = ['-created_at']
@@ -163,6 +199,8 @@ class MailAccount(models.Model):
     @property
     def ai_available(self) -> bool:
         if not self.is_active or not self.ai_enabled:
+            return False
+        if not getattr(self.domain, 'is_active', False) or not getattr(self.domain, 'ai_enabled', False):
             return False
         return bool((self.ai_api_key or '').strip())
 
@@ -226,3 +264,54 @@ class Backup(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.backup_type}) - {self.status}"
+
+
+class MailAppPassword(models.Model):
+    """IMAP/SMTP harici istemciler (Outlook/Apple Mail) için iptal edilebilir uygulama parolası."""
+
+    account = models.ForeignKey(MailAccount, on_delete=models.CASCADE, related_name='app_passwords')
+    label = models.CharField(max_length=100)
+    prefix = models.CharField(max_length=12, blank=True, default='')
+    password_hash = models.CharField(max_length=255)
+    is_active = models.BooleanField(default=True, db_index=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.account.email} ({self.label})'
+
+
+class MailAlias(models.Model):
+    """E-posta takma adı (alias) — Postfix virtual_alias_maps ile canlı eşleşir."""
+
+    domain = models.ForeignKey(MailDomain, on_delete=models.CASCADE, related_name='aliases')
+    source_email = models.EmailField(unique=True)
+    destination_email = models.TextField(help_text='Hedef adres(ler), virgülle ayrılabilir')
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['source_email']
+
+    def __str__(self):
+        return f'{self.source_email} -> {self.destination_email[:60]}'
+
+
+class MailContact(models.Model):
+    """Webmail kişi rehberi ve otomatik tamamlama (giden/gelen alıcılardan öğrenir)."""
+
+    account = models.ForeignKey(MailAccount, on_delete=models.CASCADE, related_name='contacts')
+    email = models.EmailField()
+    name = models.CharField(max_length=255, blank=True, default='')
+    frequency = models.PositiveIntegerField(default=1)
+    last_used_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('account', 'email')]
+        ordering = ['-frequency', '-last_used_at']
+
+    def __str__(self):
+        return f'{self.name} <{self.email}>' if self.name else self.email

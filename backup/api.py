@@ -2,8 +2,10 @@ from ninja import Router, Schema
 from ninja.errors import HttpError
 from jir_core.dashboard_auth import require_panel_api, safe_extract_tar
 from django.conf import settings
+from django.http import FileResponse
+from django.utils import timezone
 from core.models import Backup, MailAccount, MailDomain
-from datetime import datetime, timedelta
+from datetime import timedelta
 import os
 import subprocess
 import tarfile
@@ -83,37 +85,36 @@ def get_backup_directory():
 
 
 def create_database_dump(backup_dir):
-    db_config_path = settings.BASE_DIR / 'config' / 'db_config.json'
-    if not os.path.exists(db_config_path):
-        return False, "Veritabanı konfigürasyonu bulunamadı"
-
-    with open(db_config_path, 'r') as f:
-        db_config = json.load(f)
-
-    db_engine = db_config.get('ENGINE', '')
+    db_config = settings.DATABASES.get('default') or {}
+    db_engine = str(db_config.get('ENGINE', ''))
     dump_file = os.path.join(backup_dir, 'database.sql')
 
     try:
         if 'sqlite' in db_engine:
-            shutil.copy2(str(settings.BASE_DIR / 'db.sqlite3'), dump_file)
+            db_path = str(db_config.get('NAME') or (settings.BASE_DIR / 'db.sqlite3'))
+            if not os.path.exists(db_path):
+                return False, f"SQLite veritabanı bulunamadı: {db_path}"
+            shutil.copy2(db_path, dump_file)
             return True, dump_file
         elif 'postgres' in db_engine:
-            host = db_config.get('HOST', 'localhost')
-            port = db_config.get('PORT', 5432)
-            name = db_config.get('NAME', 'jirmail')
-            user = db_config.get('USER', 'postgres')
-            password = db_config.get('PASSWORD', '')
+            host = str(db_config.get('HOST') or 'localhost')
+            port = str(db_config.get('PORT') or 5432)
+            name = str(db_config.get('NAME') or 'jirmail')
+            user = str(db_config.get('USER') or 'postgres')
+            password = str(db_config.get('PASSWORD') or '')
 
             env = os.environ.copy()
             env['PGPASSWORD'] = password
 
             result = subprocess.run(
-                ['pg_dump', '-h', host, '-p', str(port), '-U', user, '-f', dump_file, name],
-                capture_output=True, text=True, env=env
+                ['pg_dump', '-h', host, '-p', port, '-U', user, '-f', dump_file, name],
+                capture_output=True, text=True, env=env, timeout=300
             )
             if result.returncode != 0:
                 return False, f"pg_dump hatası: {result.stderr}"
             return True, dump_file
+    except FileNotFoundError:
+        return False, "pg_dump komutu kurulu değil (postgresql-client paketi gerekli)."
     except Exception as e:
         return False, str(e)
 
@@ -131,7 +132,7 @@ def create_email_backup(backup_dir):
             for domain in MailDomain.objects.filter(is_active=True):
                 domain_path = os.path.join(mail_root, domain.name)
                 if os.path.exists(domain_path):
-                    tar.add(domain_path, arcname=f"vhosts/{domain.name}")
+                    tar.add(domain_path, arcname=domain.name)
 
         file_size = os.path.getsize(email_backup) / (1024 * 1024)
         return True, {'path': email_backup, 'size_mb': file_size}
@@ -161,137 +162,114 @@ def create_config_backup(backup_dir):
 @router.post("/create-backup", summary="Yedekleme Oluştur")
 def create_backup(request, data: BackupConfigSchema):
     _require_panel(request)
+    return create_backup_logic(
+        backup_type=data.backup_type,
+        include_emails=data.include_emails,
+        include_configs=data.include_configs,
+        include_database=data.include_database,
+        is_auto_backup=False,
+    )
+
+
+def create_backup_logic(
+    backup_type='full',
+    include_emails=False,
+    include_configs=True,
+    include_database=True,
+    is_auto_backup=True,
+):
+    """Yedek oluşturma (API ve Celery ortak mantığı)."""
+    backup = None
     try:
         backup_dir = get_backup_directory()
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        now = timezone.now()
+        timestamp = now.strftime('%Y%m%d_%H%M%S')
+        prefix = 'Auto_Backup' if is_auto_backup else 'Backup'
 
         backup = Backup.objects.create(
-            name=f"Backup_{timestamp}",
-            backup_type=data.backup_type,
-            status='running',
-            includes_emails=data.include_emails,
-            includes_configs=data.include_configs,
-            includes_database=data.include_database,
-        )
-
-        session_backup_dir = os.path.join(backup_dir, f"backup_{backup.id}")
-        os.makedirs(session_backup_dir, exist_ok=True)
-
-        results = {'database': False, 'emails': False, 'configs': False}
-        total_size = 0
-
-        if data.include_database:
-            success, result = create_database_dump(session_backup_dir)
-            results['database'] = success
-            if success and isinstance(result, str):
-                total_size += os.path.getsize(result) / (1024 * 1024)
-
-        if data.include_emails:
-            success, result = create_email_backup(session_backup_dir)
-            results['emails'] = success
-            if success and isinstance(result, dict):
-                total_size += result['size_mb']
-
-        if data.include_configs:
-            success, result = create_config_backup(session_backup_dir)
-            results['configs'] = success
-            if success and isinstance(result, dict):
-                total_size += result['size_mb']
-
-        archive_path = os.path.join(backup_dir, f"jirmail_backup_{backup.id}.tar.gz")
-        with tarfile.open(archive_path, 'w:gz') as tar:
-            tar.add(session_backup_dir, arcname='backup')
-
-        shutil.rmtree(session_backup_dir)
-
-        backup.file_path = archive_path
-        backup.file_size_mb = round(total_size, 2)
-        backup.status = 'completed'
-        backup.completed_at = datetime.now()
-        backup.save()
-
-        return {
-            "status": "success",
-            "backup_id": backup.id,
-            "file_path": archive_path,
-            "file_size_mb": round(total_size, 2),
-            "results": results
-        }
-
-    except Exception as e:
-        if 'backup' in locals():
-            backup.status = 'failed'
-            backup.error_message = str(e)
-            backup.save()
-        return {
-            "status": "error",
-            "message": f"Yedekleme hatası: {str(e)}"
-        }
-
-
-def create_backup_logic(backup_type='full', include_emails=False, include_configs=True, include_database=True):
-    """
-    Celery task'tan çağrılabilen backup oluşturma fonksiyonu.
-    """
-    try:
-        backup_dir = get_backup_directory()
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-
-        backup = Backup.objects.create(
-            name=f"Auto_Backup_{timestamp}",
+            name=f"{prefix}_{timestamp}",
             backup_type=backup_type,
             status='running',
             includes_emails=include_emails,
             includes_configs=include_configs,
             includes_database=include_database,
-            is_auto_backup=True,
+            is_auto_backup=is_auto_backup,
         )
 
         session_backup_dir = os.path.join(backup_dir, f"backup_{backup.id}")
         os.makedirs(session_backup_dir, exist_ok=True)
 
         results = {'database': False, 'emails': False, 'configs': False}
-        total_size = 0
+        errors = []
+        requested = 0
 
         if include_database:
+            requested += 1
             success, result = create_database_dump(session_backup_dir)
             results['database'] = success
-            if success and isinstance(result, str):
-                total_size += os.path.getsize(result) / (1024 * 1024)
+            if not success:
+                errors.append(f"DB: {result}")
 
         if include_emails:
+            requested += 1
             success, result = create_email_backup(session_backup_dir)
             results['emails'] = success
-            if success and isinstance(result, dict):
-                total_size += result['size_mb']
+            if not success:
+                errors.append(f"Emails: {result}")
 
         if include_configs:
+            requested += 1
             success, result = create_config_backup(session_backup_dir)
             results['configs'] = success
-            if success and isinstance(result, dict):
-                total_size += result['size_mb']
+            if not success:
+                errors.append(f"Configs: {result}")
+
+        succeeded = sum(1 for v in results.values() if v)
+        if requested > 0 and succeeded == 0:
+            shutil.rmtree(session_backup_dir, ignore_errors=True)
+            backup.status = 'failed'
+            backup.error_message = '; '.join(errors) or 'Hiçbir yedek bileşeni oluşturulamadı.'
+            backup.save()
+            return {
+                "status": "error",
+                "backup_id": backup.id,
+                "message": backup.error_message,
+                "results": results,
+            }
 
         archive_path = os.path.join(backup_dir, f"jirmail_backup_{backup.id}.tar.gz")
         with tarfile.open(archive_path, 'w:gz') as tar:
             tar.add(session_backup_dir, arcname='backup')
 
-        shutil.rmtree(session_backup_dir)
+        shutil.rmtree(session_backup_dir, ignore_errors=True)
 
+        archive_size_mb = round(os.path.getsize(archive_path) / (1024 * 1024), 2) if os.path.exists(archive_path) else 0.0
         backup.file_path = archive_path
-        backup.file_size_mb = round(total_size, 2)
+        backup.file_size_mb = archive_size_mb
         backup.status = 'completed'
-        backup.completed_at = datetime.now()
+        backup.error_message = '; '.join(errors) if errors else ''
+        backup.completed_at = timezone.now()
         backup.save()
+
+        offsite = {}
+        try:
+            from backup.s3_offsite import prune_local_backups, upload_backup_to_s3
+            offsite = upload_backup_to_s3(archive_path)
+            prune_local_backups()
+        except Exception:
+            pass
 
         return {
             "status": "success",
             "backup_id": backup.id,
             "file_path": archive_path,
-            "file_size_mb": round(total_size, 2)
+            "file_size_mb": archive_size_mb,
+            "results": results,
+            "offsite": offsite,
         }
 
     except Exception as e:
-        if 'backup' in locals():
+        if backup is not None:
             backup.status = 'failed'
             backup.error_message = str(e)
             backup.save()
@@ -350,14 +328,13 @@ def restore_backup(request, data: RestoreConfigSchema):
         if data.restore_database:
             db_dump = os.path.join(restore_dir, 'backup', 'database.sql')
             if os.path.exists(db_dump):
-                db_config_path = settings.BASE_DIR / 'config' / 'db_config.json'
-                with open(db_config_path, 'r') as f:
-                    db_config = json.load(f)
-
-                if 'sqlite' in db_config.get('ENGINE', ''):
-                    shutil.copy2(db_dump, str(settings.BASE_DIR / 'db.sqlite3'))
+                db_config = settings.DATABASES.get('default') or {}
+                engine = str(db_config.get('ENGINE', ''))
+                if 'sqlite' in engine:
+                    target_db = str(db_config.get('NAME') or (settings.BASE_DIR / 'db.sqlite3'))
+                    shutil.copy2(db_dump, target_db)
                     results['database'] = 'restored'
-                elif 'postgres' in db_config.get('ENGINE', ''):
+                elif 'postgres' in engine:
                     results['database'] = 'requires_manual_postgres'
                 else:
                     results['database'] = 'unknown_engine'
@@ -365,12 +342,9 @@ def restore_backup(request, data: RestoreConfigSchema):
                 results['database'] = 'not_found_in_backup'
 
         if data.restore_configs:
-            config_files = ['db_config.json']
-            for cf in config_files:
-                src = os.path.join(restore_dir, 'backup', cf)
-                if os.path.exists(src):
-                    shutil.copy2(src, settings.BASE_DIR / 'config' / cf)
-                    results['configs'] = 'restored'
+            configs_tar = os.path.join(restore_dir, 'backup', 'configs.tar.gz')
+            if os.path.exists(configs_tar):
+                results['configs'] = 'archived_manual_review'
 
         if data.restore_emails:
             emails_tar = os.path.join(restore_dir, 'backup', 'emails.tar.gz')
@@ -394,6 +368,19 @@ def restore_backup(request, data: RestoreConfigSchema):
         return {"status": "error", "message": f"Geri yükleme hatası: {str(e)}"}
 
 
+@router.get("/download/{backup_id}", summary="Yedek Arşivini İndir")
+def download_backup(request, backup_id: int):
+    _require_panel(request)
+    try:
+        backup = Backup.objects.get(id=backup_id)
+    except Backup.DoesNotExist:
+        raise HttpError(404, "Yedek bulunamadı")
+    if not backup.file_path or not os.path.isfile(backup.file_path):
+        raise HttpError(404, "Yedek dosyası diskte bulunamadı")
+    filename = os.path.basename(backup.file_path)
+    return FileResponse(open(backup.file_path, 'rb'), as_attachment=True, filename=filename)
+
+
 @router.delete("/delete-backup/{backup_id}", summary="Yedek Sil")
 def delete_backup(request, backup_id: int):
     _require_panel(request)
@@ -414,14 +401,14 @@ def schedule_backup(request, data: BackupConfigSchema):
     _require_panel(request)
     try:
         backup = Backup.objects.create(
-            name=f"Auto_Backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            name=f"Auto_Backup_{timezone.now().strftime('%Y%m%d_%H%M%S')}",
             backup_type=data.backup_type,
             status='pending',
             includes_emails=data.include_emails,
             includes_configs=data.include_configs,
             includes_database=data.include_database,
             is_auto_backup=True,
-            scheduled_for=datetime.now() + timedelta(hours=1)
+            scheduled_for=timezone.now() + timedelta(hours=1)
         )
         return {
             "status": "success",

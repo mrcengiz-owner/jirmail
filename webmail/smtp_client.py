@@ -72,9 +72,30 @@ def _message_id_domain(account) -> str:
     return 'localhost'
 
 
+def _learn_contacts(account, addresses: list[str]) -> None:
+    try:
+        from django.db.models import F
+        from core.models import MailContact
+
+        for raw in (addresses or [])[:20]:
+            addr = (raw or '').strip().lower()
+            if '@' not in addr or addr == (account.email or '').lower():
+                continue
+            obj, created = MailContact.objects.get_or_create(
+                account=account,
+                email=addr,
+                defaults={'name': '', 'frequency': 1},
+            )
+            if not created:
+                MailContact.objects.filter(pk=obj.pk).update(frequency=F('frequency') + 1)
+    except Exception:
+        pass
+
+
 def send_mail(account, password: str, *, to: list[str] | str, subject: str, body_text: str,
               body_html: str = '', cc: list[str] | None = None, bcc: list[str] | None = None,
-              attachments: list[dict] | None = None) -> dict:
+              attachments: list[dict] | None = None,
+              extra_headers: dict[str, str] | None = None) -> dict:
     """Postfix submission portu (587) üzerinden mail gönderir.
 
     attachments: [{'filename': 'a.pdf', 'mime_type': 'application/pdf', 'content': bytes}]
@@ -105,21 +126,29 @@ def send_mail(account, password: str, *, to: list[str] | str, subject: str, body
         msg['Subject'] = subject or ''
         msg['Message-ID'] = make_msgid(domain=_message_id_domain(account))
         msg['Date'] = formatdate(localtime=True)
+        for hk, hv in (extra_headers or {}).items():
+            if hk and hv and hk.lower() not in ('from', 'to', 'cc', 'bcc', 'subject', 'message-id', 'date'):
+                msg[hk] = str(hv)
 
-        body = body_text or ''
+        from webmail.deliverability import html_to_plain_text, wrap_clean_html
+
+        body = (body_text or '').strip()
+        if not body and body_html:
+            body = html_to_plain_text(body_html)
         signature = (getattr(account, 'signature', '') or '').strip()
         if signature and signature not in body:
             body = f'{body.rstrip()}\n\n--\n{signature}' if body.strip() else signature
 
         if body_html:
-            html = body_html
-            if signature and signature not in html:
-                sig_html = signature.replace('\n', '<br>\n')
-                html = f'{html}<br><br>--<br>{sig_html}'
-            msg.set_content(body)
-            msg.add_alternative(html, subtype='html')
+            import html as _html
+            html_part = body_html
+            if signature and signature not in html_part:
+                sig_html = _html.escape(signature).replace('\n', '<br>\n')
+                html_part = f'{html_part}<br><br>--<br>{sig_html}'
+            msg.set_content(body or ' ', subtype='plain', charset='utf-8')
+            msg.add_alternative(wrap_clean_html(html_part), subtype='html', charset='utf-8')
         else:
-            msg.set_content(body)
+            msg.set_content(body or ' ', subtype='plain', charset='utf-8')
 
         for att in (attachments or []):
             content = att.get('content', b'')
@@ -184,6 +213,7 @@ def send_mail(account, password: str, *, to: list[str] | str, subject: str, body
                     err = ' '.join(str(a) for a in exc.args if a)
                 logger.warning('Sent klasörüne IMAP append başarısız: %s', err)
                 out['sent_imap_warning'] = err
+        _learn_contacts(account, list(to_addrs) + list(cc_addrs))
         return out
     except ssl.SSLError as exc:
         # 1) Volume CA'ya geç  2) gerekirse PKI yenile + Postfix reload
@@ -201,7 +231,8 @@ def send_mail(account, password: str, *, to: list[str] | str, subject: str, body
             out = {'success': True, 'message_id': msg['Message-ID'], 'dkim': dkim_status, 'tls_healed': True}
             if dkim_status.get('required') and dkim_status.get('signed'):
                 out['message'] = 'Gönderildi (DKIM imzalı).'
-            return out
+            _learn_contacts(account, list(to_addrs) + list(cc_addrs))
+        return out
         except ssl.SSLError:
             heal = heal_mail_tls_pki(force_regen=True)
             try:
@@ -222,7 +253,8 @@ def send_mail(account, password: str, *, to: list[str] | str, subject: str, body
                 }
                 if dkim_status.get('required') and dkim_status.get('signed'):
                     out['message'] = 'Gönderildi (DKIM imzalı; TLS onarıldı).'
-                return out
+                _learn_contacts(account, list(to_addrs) + list(cc_addrs))
+        return out
             except Exception as retry_exc:
                 return {
                     'success': False,

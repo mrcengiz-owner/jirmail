@@ -31,6 +31,9 @@
       <button type="button" class="wm-settings-v5__nav-btn" :class="tab === 'ai' && 'is-active'" @click="tab = 'ai'">
         <span class="material-symbols-outlined">smart_toy</span> AI
       </button>
+      <button type="button" class="wm-settings-v5__nav-btn" :class="tab === 'security' && 'is-active'" @click="tab = 'security'; loadSecurity();">
+        <span class="material-symbols-outlined">shield</span> Güvenlik &amp; 2FA
+      </button>
       <button type="button" class="wm-settings-v5__nav-btn" :class="tab === 'appearance' && 'is-active'" @click="tab = 'appearance'">
         <span class="material-symbols-outlined">palette</span> Görünüm
       </button>
@@ -91,6 +94,76 @@
         </p>
       </section>
 
+      <section x-show="tab === 'security'" class="wm-settings-v5__section">
+        <h3>İki Faktörlü Doğrulama (2FA / TOTP)</h3>
+        <p class="wm-settings-v5__hint" style="margin-bottom:12px;">
+          Google Authenticator, Authy veya 1Password ile giriş güvenliğinizi artırın.
+        </p>
+
+        <template x-if="!totpEnabled && !totpSetupSecret">
+          <button type="button" class="wm-btn-v5 wm-btn-v5--primary" @click="startTotpSetup()">2FA Kurulumunu Başlat</button>
+        </template>
+
+        <template x-if="!totpEnabled && totpSetupSecret">
+          <div style="padding:12px;border:1px solid var(--wm-border);border-radius:8px;margin-bottom:12px;">
+            <p class="text-xs" style="margin-bottom:6px;">Authenticator uygulamanıza şu anahtarı ekleyin:</p>
+            <code style="display:block;padding:8px;background:var(--wm-surface-2);border-radius:6px;font-size:13px;word-break:break-all;margin-bottom:8px;" x-text="totpSetupSecret"></code>
+            <label class="wm-field-v5">
+              <span>6 haneli doğrulama kodu</span>
+              <input type="text" x-model="totpVerifyCode" inputmode="numeric" placeholder="123456">
+            </label>
+            <div style="display:flex;gap:8px;margin-top:8px;">
+              <button type="button" class="wm-btn-v5 wm-btn-v5--primary" @click="confirmTotpEnable()">Doğrula ve Etkinleştir</button>
+              <button type="button" class="wm-btn-v5 wm-btn-v5--ghost" @click="totpSetupSecret = ''; totpVerifyCode = ''">İptal</button>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="totpBackupCodes.length">
+          <div style="padding:12px;border:1px solid rgba(245,158,11,0.35);border-radius:8px;margin-bottom:12px;">
+            <p class="text-xs" style="font-weight:600;margin-bottom:6px;">Kurtarma kodlarınız (yalnızca bir kez gösterilir):</p>
+            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:4px;font-family:monospace;font-size:12px;">
+              <template x-for="code in totpBackupCodes" :key="code"><span x-text="code"></span></template>
+            </div>
+          </div>
+        </template>
+
+        <template x-if="totpEnabled">
+          <div style="padding:12px;border:1px solid var(--wm-border);border-radius:8px;margin-bottom:16px;">
+            <p class="text-xs" style="margin-bottom:8px;"><strong>Durum:</strong> 2FA Aktif (<span x-text="backupCodesRemaining"></span> kurtarma kodu kaldı)</p>
+            <label class="wm-field-v5">
+              <span>Kapatmak için 2FA kodu veya hesap parolası</span>
+              <input type="password" x-model="totpDisableInput" placeholder="6 haneli kod veya parola">
+            </label>
+            <button type="button" class="wm-link-danger" style="margin-top:6px;" @click="disableTotp()">2FA’yı Kapat</button>
+          </div>
+        </template>
+
+        <hr style="border-color:var(--wm-border);margin:18px 0;">
+
+        <h3>Uygulama Parolaları (IMAP / SMTP İstemcileri)</h3>
+        <p class="wm-settings-v5__hint" style="margin-bottom:10px;">
+          Outlook, Apple Mail veya Thunderbird için ana şifreniz yerine iptal edilebilir uygulama parolası oluşturun.
+        </p>
+        <div style="display:flex;gap:8px;margin-bottom:10px;">
+          <input type="text" x-model="newAppPwLabel" placeholder="Örn. iPhone Mail" style="flex:1;padding:8px 10px;border:1px solid var(--wm-border);border-radius:6px;background:var(--wm-surface-2);color:var(--wm-text);">
+          <button type="button" class="wm-btn-v5 wm-btn-v5--secondary" @click="createAppPassword()">Oluştur</button>
+        </div>
+        <div x-show="createdAppPassword" style="padding:10px;border:1px solid var(--wm-brand);border-radius:8px;margin-bottom:10px;">
+          <p class="text-xs" style="margin-bottom:4px;">Yeni uygulama parolanız (şimdi kopyalayın):</p>
+          <code style="font-size:14px;font-weight:700;" x-text="createdAppPassword"></code>
+        </div>
+        <template x-for="ap in appPasswords" :key="'ap-' + ap.id">
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--wm-border);font-size:13px;">
+            <div>
+              <strong x-text="ap.label"></strong>
+              <span style="opacity:0.6;margin-left:6px;font-family:monospace;" x-text="ap.prefix + '••••'"></span>
+            </div>
+            <button type="button" class="wm-link-danger" @click="revokeAppPassword(ap.id)">İptal et</button>
+          </div>
+        </template>
+      </section>
+
       <section x-show="tab === 'appearance'" class="wm-settings-v5__section">
         <h3>Tema</h3>
         <div class="wm-theme-v5">
@@ -112,5 +185,5 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script src="{% url 'webmail:asset' asset_path='js/webmail/settings-app.js' %}?v=20260830f"></script>
+<script src="{% url 'webmail:asset' asset_path='js/webmail/settings-app.js' %}?v=20261226a"></script>
 {% endblock %}

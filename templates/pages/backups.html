@@ -25,7 +25,7 @@
     </header>
 
     <div class="space-y-3" x-show="backups.length > 0">
-        <template x-for="backup in backups" :key="backup.name">
+        <template x-for="backup in backups" :key="backup.id || backup.name">
             <div class="bento-card flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div class="flex items-center gap-3 min-w-0">
                     <div class="w-11 h-11 rounded-xl bg-success-500/10 border border-success-500/20 flex items-center justify-center shrink-0">
@@ -35,17 +35,20 @@
                     </div>
                     <div class="min-w-0">
                         <h4 class="text-white font-semibold truncate" x-text="backup.name"></h4>
-                        <p class="text-xs text-slate-500" x-text="backup.date"></p>
+                        <p class="text-xs text-slate-500"
+                           x-text="formatDate(backup.created_at) + (backup.file_size_mb ? ' · ' + backup.file_size_mb + ' MB' : '') + (backup.status ? ' · ' + backup.status : '')"></p>
                     </div>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                    <button class="btn btn-sm btn-secondary flex-1 sm:flex-none">
+                    <button type="button" @click="downloadBackup(backup)" :disabled="backup.status !== 'completed'"
+                            class="btn btn-sm btn-secondary flex-1 sm:flex-none">
                         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
                         </svg>
                         İndir
                     </button>
-                    <button class="btn btn-sm bg-danger-500/10 text-danger-400 hover:bg-danger-500/20 border border-danger-500/20 flex-1 sm:flex-none">
+                    <button type="button" @click="deleteBackup(backup)"
+                            class="btn btn-sm bg-danger-500/10 text-danger-400 hover:bg-danger-500/20 border border-danger-500/20 flex-1 sm:flex-none">
                         Sil
                     </button>
                 </div>

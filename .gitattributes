@@ -1,0 +1,10 @@
+# Linux konteyner betikleri ve şablonlar her zaman LF olmalı (CRLF bash/sh hatasını önler)
+*.sh text eol=lf
+*.tpl text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf

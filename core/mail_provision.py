@@ -24,8 +24,17 @@ def mail_root() -> Path:
 
 
 def account_maildir(account) -> Path:
-    domain = account.domain.name if hasattr(account, 'domain') else str(account.domain)
-    return mail_root() / domain / account.username
+    root = mail_root().resolve()
+    domain = (account.domain.name if hasattr(account, 'domain') else str(account.domain)).strip().lower()
+    username = (account.username or '').strip().lower()
+    if not domain or not username or '..' in domain or '..' in username or '/' in domain or '/' in username or '\\' in domain or '\\' in username:
+        raise ValueError(f'Güvensiz maildir bileşeni: {domain}/{username}')
+    target = (root / domain / username).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f'Güvensiz maildir yolu: {target}') from exc
+    return target
 
 
 def ensure_maildir(account, *, chown: bool = True) -> Path:

@@ -103,6 +103,12 @@
                         Cloudflare'de düzelt
                     </button>
                     <button type="button"
+                            class="btn btn-sm btn-secondary flex-1 justify-center"
+                            @click="checkDeliverability(d.name)"
+                            :disabled="deliverabilityLoading">
+                        Spam Skoru
+                    </button>
+                    <button type="button"
                             class="btn btn-sm flex-1 justify-center"
                             :class="d.is_active
                                 ? 'bg-warning-500/10 text-warning-400 hover:bg-warning-500/20 border border-warning-500/25'
@@ -140,6 +146,33 @@
             </svg>
             İlk domaini ekle
         </button>
+    </div>
+
+    <div x-show="deliverabilityReport" x-cloak class="bento-card mt-4 border border-primary-500/30">
+        <div class="flex items-center justify-between gap-3 mb-3">
+            <div>
+                <h3 class="text-white font-semibold" x-text="'Teslim Edilebilirlik Skoru — ' + (deliverabilityReport ? deliverabilityReport.domain : '')"></h3>
+                <p class="text-xs text-slate-400" x-text="deliverabilityReport ? ('IP: ' + (deliverabilityReport.server_ip || '—') + ' · Not: ' + deliverabilityReport.grade + ' (' + deliverabilityReport.score + '/100)') : ''"></p>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" @click="deliverabilityReport = null">Kapat</button>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 mb-3">
+            <template x-for="chk in (deliverabilityReport ? deliverabilityReport.checks : [])" :key="chk.id">
+                <div class="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 text-xs">
+                    <div class="flex items-center justify-between mb-1">
+                        <strong class="text-slate-200" x-text="chk.label"></strong>
+                        <span :class="chk.ok ? 'text-emerald-400' : 'text-amber-400'" x-text="chk.ok ? 'OK' : 'Eksik'"></span>
+                    </div>
+                    <p class="text-slate-400 break-all" x-text="chk.detail"></p>
+                </div>
+            </template>
+        </div>
+        <div x-show="deliverabilityReport && deliverabilityReport.action_items && deliverabilityReport.action_items.length" class="text-xs text-amber-300 space-y-1">
+            <p class="font-semibold">Spama düşmemek için yapılacaklar:</p>
+            <template x-for="(act, idx) in (deliverabilityReport ? deliverabilityReport.action_items : [])" :key="idx">
+                <p x-text="'• ' + act"></p>
+            </template>
+        </div>
     </div>
 
     <!-- Modal: Domain ekle -->

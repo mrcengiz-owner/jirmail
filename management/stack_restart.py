@@ -13,14 +13,15 @@ from management.docker_containers import SERVICE_KEYS, merged_container_name
 
 logger = logging.getLogger(__name__)
 
-# Django kendini yeniden başlatmasın
+# Bağımlılık sırası: önce altyapı (postgres/redis), sonra mail ve worker servisleri.
+# Django kendini yeniden başlatmaz.
 _RESTART_ORDER = (
-    'celery_beat',
-    'celery',
-    'postfix',
-    'dovecot',
-    'redis',
     'postgres',
+    'redis',
+    'dovecot',
+    'postfix',
+    'celery',
+    'celery_beat',
 )
 
 
@@ -71,7 +72,7 @@ def restart_service_container(client, service_key: str, *, timeout: int = 30) ->
         return {'service': service_key, 'ok': False, 'message': str(exc)}
 
 
-def restart_compose_stack(*, include_postgres: bool = True) -> dict[str, Any]:
+def restart_compose_stack(*, include_postgres: bool = False) -> dict[str, Any]:
     """
     Deploy sonrası mail stack + worker konteynerlerini yeniden başlatır.
     Yalnızca JIR_COMPOSE_STACK ve docker.sock erişimi varken çalışır.

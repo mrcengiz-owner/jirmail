@@ -55,14 +55,16 @@ def create_pending_action(
 def list_pending_actions(account, *, limit: int = 30) -> dict[str, Any]:
     from webmail.models import MailAiPendingAction
 
-    rows = MailAiPendingAction.objects.filter(
+    qs = MailAiPendingAction.objects.filter(
         account=account,
         status=MailAiPendingAction.STATUS_PENDING,
-    ).order_by('-created_at')[:limit]
+    ).order_by('-created_at')
+    total = qs.count()
+    rows = list(qs[:limit])
     return {
         'success': True,
         'items': [_action_dict(r) for r in rows],
-        'total': rows.count() if hasattr(rows, 'count') else len(list(rows)),
+        'total': total,
     }
 
 
@@ -105,6 +107,20 @@ def approve_action(account, password: str, action_id: int) -> dict[str, Any]:
         action_type=row.action_type,
         action_target=row.action_target,
     )
+    from webmail.ai.audit import record_ai_audit
+
+    record_ai_audit(
+        account,
+        action_type=row.action_type,
+        source='approval',
+        uid=row.uid,
+        folder=row.folder,
+        target=row.action_target,
+        subject=row.subject,
+        from_addr=row.from_addr,
+        status='ok' if res.get('success') else 'failed',
+        detail=res.get('message') or row.reason or '',
+    )
     if not res.get('success'):
         return res
 
@@ -140,8 +156,13 @@ def reject_action(account, action_id: int) -> dict[str, Any]:
 
 
 def agent_stats(account) -> dict[str, Any]:
+    from datetime import datetime, timedelta
+    from webmail.ai.audit import usage_summary
     from webmail.ai.reply import list_needs_reply
-    from webmail.models import MailAiPendingAction, MailFolder, MailMessageCache
+    from webmail.models import MailAiAuditLog, MailAiPendingAction, MailFolder, MailMessageCache
+
+    now = timezone.now()
+    since_24h = now - timedelta(hours=24)
 
     pending = MailAiPendingAction.objects.filter(
         account=account,
@@ -149,15 +170,52 @@ def agent_stats(account) -> dict[str, Any]:
     ).count()
     nr = list_needs_reply(account, limit=50)
     triaged = 0
+    triaged_24h = 0
+    urgent_24h = 0
+    categories_24h: dict[str, int] = {}
+
     inbox = MailFolder.objects.filter(account=account, name__iexact='INBOX').first()
     if inbox:
         for row in MailMessageCache.objects.filter(folder=inbox, is_deleted=False)[:200]:
             ai = row.ai_meta if isinstance(row.ai_meta, dict) else {}
-            if ai.get('triaged_at'):
-                triaged += 1
+            t_raw = ai.get('triaged_at')
+            if not t_raw:
+                continue
+            triaged += 1
+            try:
+                t_dt = datetime.fromisoformat(str(t_raw).replace('Z', '+00:00'))
+                if timezone.is_naive(t_dt):
+                    t_dt = timezone.make_aware(t_dt, timezone.get_current_timezone())
+                if t_dt >= since_24h:
+                    triaged_24h += 1
+                    cat = str(ai.get('category') or 'other')
+                    categories_24h[cat] = categories_24h.get(cat, 0) + 1
+                    if str(ai.get('priority') or '').lower() in ('urgent', 'high'):
+                        urgent_24h += 1
+            except Exception:
+                pass
+
+    audit_24h = 0
+    try:
+        audit_24h = MailAiAuditLog.objects.filter(account=account, created_at__gte=since_24h).count()
+    except Exception:
+        pass
+
+    usage_30d = {'total_tokens': 0, 'estimated_cost_usd': 0.0}
+    try:
+        usage_30d = usage_summary(account, days=30)
+    except Exception:
+        pass
+
     return {
         'success': True,
         'pending_approvals': pending,
         'needs_reply': nr.get('total', 0),
         'triaged_in_cache': triaged,
+        'triaged_24h': triaged_24h,
+        'urgent_24h': urgent_24h,
+        'categories_24h': categories_24h,
+        'audit_24h': audit_24h,
+        'tokens_30d': usage_30d.get('total_tokens', 0),
+        'cost_30d_usd': usage_30d.get('estimated_cost_usd', 0.0),
     }

@@ -15,7 +15,7 @@ Endpoint'ler:
 """
 from __future__ import annotations
 
-from django.http import HttpRequest
+from django.http import HttpRequest, JsonResponse
 from ninja import Router
 from ninja.errors import HttpError
 from jir_core.dashboard_auth import is_allowed_log_container, require_panel_api
@@ -84,6 +84,16 @@ def release_queue_entry(request: HttpRequest, queue_id: str):
     return postfix_inspector.release_message(queue_id)
 
 
+@router.get('/dnsbl/server', summary='Sunucunun kendi çıkış IP DNSBL kontrolü')
+def dnsbl_check_server(request: HttpRequest):
+    _require_panel(request)
+    from dns_providers.records import detect_public_ip
+    ip = (detect_public_ip() or '').strip()
+    if not ip:
+        return {'success': False, 'message': 'Sunucu genel IP adresi tespit edilemedi.'}
+    return check_ip(ip)
+
+
 @router.get('/dnsbl/{ip}', summary='IP DNSBL kontrol')
 def dnsbl_check(request: HttpRequest, ip: str):
     _require_panel(request)
@@ -93,17 +103,20 @@ def dnsbl_check(request: HttpRequest, ip: str):
 @router.get('/reputation', summary='Mail reputation istatistik')
 def reputation(request: HttpRequest, window_hours: int = 24):
     _require_panel(request)
-    return {'success': True, **compute_stats(window_hours=window_hours)}
+    hours = max(1, min(720, int(window_hours)))
+    return {'success': True, **compute_stats(window_hours=hours)}
 
 
 def logs_stream(request: HttpRequest):
     """SSE — mail log canlı yayını."""
-    _require_panel(request)
+    denied = require_panel_api(request)
+    if denied:
+        return JsonResponse(denied, status=403)
     container = request.GET.get('container', 'jir_postfix')
     if not is_allowed_log_container(container):
-        raise HttpError(400, 'İzin verilmeyen container')
+        return JsonResponse({'status': 'error', 'message': 'İzin verilmeyen container'}, status=400)
     try:
-        lines = int(request.GET.get('lines', '100'))
+        lines = max(1, min(2000, int(request.GET.get('lines', '100'))))
     except ValueError:
         lines = 100
     return log_sse_response(container, lines=lines)

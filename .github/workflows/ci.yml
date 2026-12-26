@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DEBUG: "True"
+      SECRET_KEY: "ci-test-secret-key-not-for-production"
+      MAIL_TLS_MODE: "off"
+      ALLOW_INSECURE_MAIL_TLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Django system check
+        run: python manage.py check
+      - name: Check migrations consistency
+        run: python manage.py makemigrations --check --dry-run
+      - name: Run unit test suite
+        run: python manage.py test tests --verbosity=2
+      - name: Run UI property tests
+        run: pytest tests/test_ui_properties.py -v

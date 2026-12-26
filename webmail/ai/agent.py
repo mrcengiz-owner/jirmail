@@ -109,6 +109,8 @@ def triage_message_content(
             ],
             provider=cfg['provider'],
             timeout=60.0,
+            account=account,
+            operation='triage',
         )
     except ValueError as exc:
         return {'success': False, 'message': str(exc)}
@@ -260,9 +262,33 @@ def execute_imap_action(
 
         if act in ('spam', 'archive', 'move_folder', 'delete', 'not_spam') and folder_obj:
             MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
+        from webmail.ai.audit import record_ai_audit
+        msg_row = MailMessageCache.objects.filter(folder=folder_obj, uid=uid).only('subject', 'from_addr').first() if folder_obj else None
+        record_ai_audit(
+            account,
+            action_type=act,
+            source='imap',
+            uid=uid,
+            folder=imap_folder,
+            target=action_target or '',
+            subject=(msg_row.subject if msg_row else ''),
+            from_addr=(msg_row.from_addr if msg_row else ''),
+            status='ok',
+        )
         return {'success': True, 'action': act}
     except Exception as exc:
         logger.warning('IMAP action %s uid=%s: %s', act, uid, exc)
+        from webmail.ai.audit import record_ai_audit
+        record_ai_audit(
+            account,
+            action_type=act,
+            source='imap',
+            uid=uid,
+            folder=imap_folder,
+            target=action_target or '',
+            status='failed',
+            detail=str(exc),
+        )
         return {'success': False, 'message': str(exc)}
 
 
@@ -373,12 +399,17 @@ def organize_inbox(account, password: str, *, limit: int = 25, autopilot: bool =
             ai_action = _action_from_ai_meta(ai, autopilot)
             if ai_action:
                 action = ai_action
-            elif ai.get('suggested_action') not in (None, '', 'none') and profile.mode == MailAgentProfile.MODE_ASSIST:
-                sa = ai.get('suggested_action')
-                action = {
-                    'action_type': 'spam' if sa == 'spam' else ('archive' if sa == 'archive' else sa),
-                    'action_target': ai.get('move_to') or '',
-                }
+            elif ai.get('suggested_action') not in (None, '', 'none', 'reply') and profile.mode == MailAgentProfile.MODE_ASSIST:
+                conf = float(ai.get('confidence') or 0)
+                sa = str(ai.get('suggested_action') or '').strip().lower()
+                if conf >= 0.55 and sa in ('spam', 'archive', 'mark_read', 'star', 'move', 'move_folder'):
+                    mapped = 'move_folder' if sa == 'move' else sa
+                    target = (ai.get('move_to') or '').strip()
+                    if mapped != 'move_folder' or target:
+                        action = {
+                            'action_type': mapped,
+                            'action_target': target,
+                        }
 
         if not action:
             continue
@@ -566,6 +597,8 @@ def generate_inbox_digest(account, password: str) -> dict[str, Any]:
             ],
             provider=cfg['provider'],
             timeout=90.0,
+            account=account,
+            operation='digest',
         )
     except ValueError as exc:
         return {'success': False, 'message': str(exc)}

@@ -653,13 +653,6 @@ def _run_migrations(recorder: StepRecorder, *, subprocess_database_url: str | No
 
         from django.core.management import call_command
 
-        recorder.log('makemigrations çalıştırılıyor...')
-        try:
-            call_command('makemigrations', verbosity=0, interactive=False)
-            recorder.log('makemigrations tamamlandı.')
-        except Exception as mm_exc:
-            recorder.log(f'makemigrations uyarısı: {mm_exc}')
-
         recorder.log('migrate çalıştırılıyor...')
         call_command('migrate', verbosity=0, interactive=False)
         recorder.log('Migration tamamlandı.')
@@ -1158,9 +1151,12 @@ def run_installation(run_id: str) -> None:
             _request_tls_certificate(config, _make_step(run, order, 'TLS sertifikası',
                                                          'Let\'s Encrypt sertifika talebi (staging)'))
 
+        from jir_core.field_crypto import scrub_snapshot_secrets
+
         run.status = 'completed'
         run.finished_at = timezone.now()
-        run.save(update_fields=['status', 'finished_at'])
+        run.config_snapshot = scrub_snapshot_secrets(run.config_snapshot)
+        run.save(update_fields=['status', 'finished_at', 'config_snapshot'])
 
         publish_event(str(run.run_id), 'completed', {
             'run_id': str(run.run_id),
@@ -1168,10 +1164,13 @@ def run_installation(run_id: str) -> None:
         })
     except Exception as exc:
         logger.exception('Installation failed')
+        from jir_core.field_crypto import scrub_snapshot_secrets
+
         run.status = 'failed'
         run.error_message = str(exc)
         run.finished_at = timezone.now()
-        run.save(update_fields=['status', 'error_message', 'finished_at'])
+        run.config_snapshot = scrub_snapshot_secrets(run.config_snapshot)
+        run.save(update_fields=['status', 'error_message', 'finished_at', 'config_snapshot'])
         publish_event(str(run.run_id), 'failed', {
             'run_id': str(run.run_id),
             'message': str(exc),

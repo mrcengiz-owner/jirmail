@@ -91,17 +91,22 @@ def generate_reply_draft(
             ],
             provider=cfg['provider'],
             timeout=75.0,
+            account=account,
+            operation='reply',
         )
     except ValueError as exc:
         return {'success': False, 'message': str(exc)}
 
+    import html as _html
+
     reply_body = (out['content'] or '').strip()
+    safe_html = f'<p>{_html.escape(reply_body).replace(chr(10), "</p><p>")}</p>'
     return {
         'success': True,
         'to': to_addr,
         'subject': _reply_subject(subject),
         'body': reply_body,
-        'body_html': f'<p>{reply_body.replace(chr(10), "</p><p>")}</p>',
+        'body_html': safe_html,
         'tone': tone,
         'model': out.get('model'),
     }

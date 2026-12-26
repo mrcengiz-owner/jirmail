@@ -208,9 +208,12 @@ def run_ai_task(task_id: int, password_enc: str = ''):
 
 @shared_task(name='webmail.process_scheduled_mail')
 def process_scheduled_mail():
+    import os
     from django.utils import timezone
 
+    from webmail.credential_cache import get_cached_account_password
     from webmail.models import ScheduledMail
+    from webmail.recipients import parse_recipient_list
     from webmail.smtp_client import send_mail
 
     now = timezone.now()
@@ -223,13 +226,27 @@ def process_scheduled_mail():
     for row in pending:
         account = row.account
         try:
+            password = get_cached_account_password(account.id)
+            attachments = []
+            for item in (row.attachments_meta or []):
+                p = item.get('path')
+                if p and os.path.isfile(p):
+                    with open(p, 'rb') as fh:
+                        attachments.append({
+                            'filename': item.get('filename') or os.path.basename(p),
+                            'content': fh.read(),
+                            'mime_type': item.get('mime_type') or 'application/octet-stream',
+                        })
             out = send_mail(
                 account,
-                '',
-                to=[x.strip() for x in row.to_addr.split(',') if x.strip()],
+                password,
+                to=parse_recipient_list(row.to_addr),
+                cc=parse_recipient_list(row.cc_addr) or None,
+                bcc=parse_recipient_list(row.bcc_addr) or None,
                 subject=row.subject,
                 body_text=row.body_text,
                 body_html=row.body_html,
+                attachments=attachments or None,
             )
             if out.get('success'):
                 row.status = ScheduledMail.STATUS_SENT
@@ -296,6 +313,8 @@ def ai_agent_scheduled():
     from webmail.credential_cache import get_cached_account_password
     from webmail.models import MailAgentProfile
 
+    from webmail.ai.audit import is_budget_exceeded
+
     queued = 0
     for profile in MailAgentProfile.objects.filter(
         mode__in=[MailAgentProfile.MODE_ASSIST, MailAgentProfile.MODE_AUTOPILOT],
@@ -303,6 +322,9 @@ def ai_agent_scheduled():
     ).select_related('account', 'account__domain'):
         account = profile.account
         if not account.ai_available or not account.is_active:
+            continue
+        exceeded, _spent, _limit = is_budget_exceeded(account)
+        if exceeded:
             continue
         pwd = get_cached_account_password(account.id)
         if not pwd:
@@ -337,7 +359,8 @@ def ai_digest_scheduled():
     ).select_related('account', 'account__domain'):
         if profile.digest_hour != hour:
             continue
-        if profile.last_digest_at and (now - profile.last_digest_at) < timedelta(hours=20):
+        min_gap = timedelta(days=6, hours=20) if profile.digest_frequency == MailAgentProfile.DIGEST_WEEKLY else timedelta(hours=20)
+        if profile.last_digest_at and (now - profile.last_digest_at) < min_gap:
             continue
         account = profile.account
         if not account.ai_available:
@@ -357,3 +380,36 @@ def ai_digest_scheduled():
         except Exception as exc:
             logger.warning('digest queue %s: %s', account.email, exc)
     return {'queued': queued}
+
+
+@shared_task(name='webmail.sync_active_inboxes')
+def sync_active_inboxes():
+    """Aktif oturumu olan hesapların INBOX'ını senkronla, yeni mailleri SSE ile bildir ve auto-responder çalıştır."""
+    from core.models import MailAccount
+    from webmail.auto_responder import process_auto_responder_for_messages
+    from webmail.credential_cache import get_cached_account_password
+    from webmail.imap_client import sync_folder_metadata
+    from webmail.models import MailFolder, MailMessageCache
+    from webmail.sse import publish_new_mail
+
+    synced = 0
+    new_total = 0
+    for account in MailAccount.objects.filter(is_active=True, domain__is_active=True).select_related('domain')[:100]:
+        pwd = get_cached_account_password(account.id)
+        if not pwd:
+            continue
+        try:
+            res = sync_folder_metadata(account, pwd, 'INBOX', limit=50)
+            synced += 1
+            new_uids = res.get('new_uids') or []
+            if new_uids:
+                new_total += len(new_uids)
+                publish_new_mail(account.id, {'folder': 'INBOX', 'count': len(new_uids), 'unread': res.get('unread', 0)})
+                if account.auto_responder_enabled:
+                    folder_obj = MailFolder.objects.filter(account=account, name__iexact='INBOX').first()
+                    if folder_obj:
+                        new_msgs = MailMessageCache.objects.filter(folder=folder_obj, uid__in=new_uids, is_deleted=False)
+                        process_auto_responder_for_messages(account, pwd, new_msgs)
+        except Exception as exc:
+            logger.debug('sync_active_inboxes %s: %s', account.email, exc)
+    return {'synced': synced, 'new_messages': new_total}

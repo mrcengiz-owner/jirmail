@@ -39,14 +39,17 @@ if ! doveconf -n >/dev/null 2>&1; then
   exit 1
 fi
 
+mkdir -p /var/mail/vhosts
+chown 5000:5000 /var/mail/vhosts 2>/dev/null || true
+
 CERT=/etc/dovecot/ssl/dovecot.crt
 KEY=/etc/dovecot/ssl/dovecot.key
 PKI_CERT=/etc/jir-mail/tls/server.crt
 PKI_KEY=/etc/jir-mail/tls/server.key
 if [ -s "$PKI_CERT" ] && [ -s "$PKI_KEY" ]; then
-  cp "$PKI_CERT" "$CERT"
-  cp "$PKI_KEY" "$KEY"
-  chmod 600 "$KEY"
+  # Symlink: PKI yenilenince `doveadm reload` doğrudan güncel sertifikayı okur
+  ln -sf "$PKI_CERT" "$CERT"
+  ln -sf "$PKI_KEY" "$KEY"
 elif [ ! -s "$CERT" ]; then
   CN="${MAIL_DOMAIN:-mail.local}"
   openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \

@@ -25,7 +25,7 @@ from .models import InstallationRun, InstallationStep
 from .orchestrator import _resolve_profile_and_client, run_installation
 from .mail_connectivity import auto_setup_mail_services
 from .bootstrap_jobs import bootstrap_state_snapshot, start_bootstrap_async
-from .single_server import discover_stack_paths
+from .single_server import bootstrap_single_server, discover_stack_paths
 from .mail_stack import collect_installer_mail_stack_status, provision_mail_stack_docker
 from .port_check import scan_mail_stack_ports
 from .profiles import (
@@ -387,7 +387,7 @@ def mail_stack_provision(request: HttpRequest, data: MailStackProvisionSchema):
         'postgres_user': data.postgres_user,
     }
     if (data.docker_network or '').strip():
-        os.environ['MAIL_STACK_DOCKER_NETWORK'] = data.docker_network.strip()
+        cfg['docker_network'] = data.docker_network.strip()
     return bootstrap_single_server(cfg)
 
 
@@ -552,6 +552,11 @@ def install_stream(request: HttpRequest, run_id: str):
 
     django-ninja yerine doğrudan Django view: streaming için en sade yol.
     """
+    denied = _guard_install(request, allow_panel_when_installed=True)
+    if denied:
+        return JsonResponse(denied, status=403)
+    if not InstallationRun.objects.filter(run_id=run_id).exists():
+        return JsonResponse({'status': 'error', 'message': 'Kurulum çalışması bulunamadı.'}, status=404)
     return sse_response(run_id)
 
 

@@ -22,6 +22,11 @@
         <input id="password" type="password" x-model="password" autocomplete="current-password" required
                placeholder="••••••••" :class="passwordError && 'wm-input-error'">
       </div>
+      <div class="wm-form-group" x-show="requiresTotp" x-cloak>
+        <label for="totp_code">2FA Doğrulama Kodu</label>
+        <input id="totp_code" type="text" x-model="totpCode" inputmode="numeric"
+               autocomplete="one-time-code" placeholder="6 haneli kod veya kurtarma kodu">
+      </div>
       <div x-show="errorMessage" x-cloak class="wm-alert wm-alert--error" x-text="errorMessage"></div>
       <button type="submit" class="wm-btn wm-btn-primary wm-w-full" :disabled="isLoading">
         <span x-text="isLoading ? 'Giriş yapılıyor…' : 'Gelen kutusuna gir'"></span>
@@ -41,6 +46,8 @@ function webmailLoginForm() {
     return {
         email: '',
         password: '',
+        requiresTotp: false,
+        totpCode: '',
         isLoading: false,
         errorMessage: '',
         emailError: false,
@@ -58,10 +65,13 @@ function webmailLoginForm() {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
-                    body: JSON.stringify({ email: this.email, password: this.password })
+                    body: JSON.stringify({ email: this.email, password: this.password, totp_code: this.totpCode || '' })
                 });
                 const data = await res.json();
-                if (data.status === 'success') {
+                if (data.status === 'totp_required' || data.requires_totp) {
+                    this.requiresTotp = true;
+                    this.errorMessage = data.message || '2FA doğrulama kodunu girin.';
+                } else if (data.status === 'success') {
                     window.location.href = data.redirect_url || '/webmail/';
                 } else {
                     this.errorMessage = data.message || 'Giriş başarısız.';

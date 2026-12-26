@@ -44,20 +44,35 @@ class Route53Provider(DNSProvider):
     def create_record(self, zone: str, record: DNSRecord) -> dict:
         return self.ensure_record(zone, record)
 
+    @staticmethod
+    def _format_txt_value(raw: str) -> str:
+        """Route53 TXT kayıtları <=255 karakterlik tırnaklı parçalara bölünmelidir (2048-bit DKIM için)."""
+        val = (raw or '').strip()
+        if val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        val = val.replace('\\', '\\\\').replace('"', '\\"')
+        chunks = [f'"{val[i:i + 250]}"' for i in range(0, len(val), 250)] or ['""']
+        return ' '.join(chunks)
+
     def ensure_record(self, zone: str, record: DNSRecord) -> dict:
         """Route53 UPSERT."""
         try:
             client = self._get_client()
             zone_id = self._get_hosted_zone_id(zone)
-            full_name = record.name if record.name and record.name != '@' else zone
-            if not full_name.endswith('.'):
-                full_name += '.'
+            zone_clean = zone.strip().rstrip('.')
+            name = (record.name or '').strip().rstrip('.')
+            if not name or name == '@':
+                full_name = f'{zone_clean}.'
+            elif name == zone_clean or name.endswith('.' + zone_clean):
+                full_name = f'{name}.'
+            else:
+                full_name = f'{name}.{zone_clean}.'
 
             value = record.content
             if record.type == 'MX' and record.priority is not None:
                 value = f'{record.priority} {record.content}'
-            if record.type == 'TXT' and not value.startswith('"'):
-                value = f'"{value}"'
+            if record.type == 'TXT':
+                value = self._format_txt_value(value)
 
             response = client.change_resource_record_sets(
                 HostedZoneId=zone_id,

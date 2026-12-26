@@ -28,3 +28,16 @@ class Command(BaseCommand):
             force=bool(options['force']),
         )
         self.stdout.write(self.style.SUCCESS(f'PKI hazır: {tls_dir} ({len(material.ca_cert_pem)} byte CA)'))
+
+        # Aktif DKIM anahtarlarını OpenDKIM milter için paylaşılan TLS dizinine aktar
+        try:
+            from core.models import MailDomain
+
+            exported = 0
+            for dom in MailDomain.objects.filter(is_active=True, dkim_enabled=True):
+                if dom.export_opendkim_key():
+                    exported += 1
+            if exported:
+                self.stdout.write(self.style.SUCCESS(f'OpenDKIM anahtarı aktarıldı: {exported} domain'))
+        except Exception:
+            pass

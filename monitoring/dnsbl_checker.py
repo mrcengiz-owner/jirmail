@@ -14,12 +14,14 @@ logger = logging.getLogger(__name__)
 DNSBL_PROVIDERS = [
     {'name': 'Spamhaus ZEN', 'host': 'zen.spamhaus.org'},
     {'name': 'SpamCop', 'host': 'bl.spamcop.net'},
-    {'name': 'SORBS', 'host': 'dnsbl.sorbs.net'},
     {'name': 'Barracuda', 'host': 'b.barracudacentral.org'},
     {'name': 'Mailspike Z', 'host': 'z.mailspike.net'},
     {'name': 'PSBL', 'host': 'psbl.surriel.com'},
     {'name': 'UCEPROTECT-1', 'host': 'dnsbl-1.uceprotect.net'},
 ]
+
+# Spamhaus genel DNS çözümleyici hata kodları — gerçek kara liste kaydı değildir
+_SPAMHAUS_ERROR_CODES = frozenset({'127.255.255.252', '127.255.255.254', '127.255.255.255'})
 
 
 def _reverse_ip(ip: str) -> str:
@@ -54,15 +56,19 @@ def check_ip(ip: str, *, providers: list[dict] | None = None, timeout: float = 5
         try:
             answers = resolver.resolve(query, 'A')
             answer_codes = [str(r) for r in answers]
-            item['listed'] = True
-            item['answer'] = answer_codes
-            listed_count += 1
+            if provider['host'] == 'zen.spamhaus.org' and all(c in _SPAMHAUS_ERROR_CODES for c in answer_codes):
+                item['listed'] = False
+                item['error'] = 'Genel DNS çözümleyici (Spamhaus kota/engel kodu) — kara liste değil'
+            else:
+                item['listed'] = True
+                item['answer'] = answer_codes
+                listed_count += 1
 
-            try:
-                txt = resolver.resolve(query, 'TXT')
-                item['reason'] = ' | '.join(str(r).strip('"') for r in txt)
-            except Exception:
-                pass
+                try:
+                    txt = resolver.resolve(query, 'TXT')
+                    item['reason'] = ' | '.join(str(r).strip('"') for r in txt)
+                except Exception:
+                    pass
 
         except dns.resolver.NXDOMAIN:
             item['listed'] = False

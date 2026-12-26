@@ -26,7 +26,7 @@ WEBROOT_VOLUME = 'jir_certbot_webroot'
 
 def _get_docker_client():
     import docker
-    docker_host = getattr(settings, 'DOCKER_HOST', None) or 'unix://var/run/docker.sock'
+    docker_host = getattr(settings, 'DOCKER_HOST', None) or 'unix:///var/run/docker.sock'
     return docker.DockerClient(base_url=docker_host, timeout=120)
 
 

@@ -78,8 +78,17 @@ class NamecheapProvider(DNSProvider):
                 'mx_pref': str(record.priority or 10) if record.type == 'MX' else '10',
                 'ttl': str(record.ttl),
             }
+            txt_prefix = None
+            if record.type.upper() == 'TXT':
+                for p in ('v=spf1', 'v=DMARC1', 'v=DKIM1'):
+                    if (record.content or '').strip().startswith(p):
+                        txt_prefix = p
+                        break
+
             for i, h in enumerate(hosts):
                 if (h.get('name') or '@').lower() == host.lower() and (h.get('type') or '').upper() == record.type.upper():
+                    if txt_prefix and not (h.get('address') or '').strip().startswith(txt_prefix):
+                        continue
                     hosts[i] = new_host
                     replaced = True
                     break

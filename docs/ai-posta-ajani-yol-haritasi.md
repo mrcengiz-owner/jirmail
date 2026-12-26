@@ -1,61 +1,22 @@
 # Jîr-Mail AI Posta Ajanı — Yol Haritası
 
-> **Amaç:** E-postanın tamamını yapay zekanın yönetmesi — sınıflandırma, organize, yanıt, onay, VIP, özet.
+> **Amaç:** E-postanın tamamını yapay zekanın yönetmesi — sınıflandırma, organize, yanıt, onay, VIP, tehdit skoru, denetim ve maliyet takibi.
 
-**Güncelleme:** Telegram / WhatsApp bildirimleri **kapsam dışı** (şimdilik). Uygulama içi SSE + toast yeterli.
-
----
-
-## Tamamlanan
-
-| Faz | İçerik |
-|-----|--------|
-| **0** | Temel ajan: triage, organize, kurallar, digest, Celery, AI panel |
-| **1** | Akıllı yanıt: draft, send, yanıt bekleyenler |
-| **3** | Onay kuyruğu: `MailAiPendingAction`, onayla/reddet, assist modu |
-| **4 (kısmi)** | VIP gönderenler: `MailVipSender`, triage önceliği |
-| **UI v4** | Modern webmail: ajan komut çubuğu, onay sekmesi, kart tasarım |
+**Güncelleme:** Telegram / WhatsApp bildirimleri **kapsam dışı** (şimdilik). Uygulama içi SSE + toast + ses + tarayıcı Notification API aktif.
 
 ---
 
-## Faz 2 — Uygulama İçi Bildirim (Telegram yok)
+## Tamamlanan Fazlar
 
-| Görev | Durum |
-|-------|--------|
-| SSE `approval_update` | ✅ |
-| Toast acil / onay bekleyen | ✅ (JS) |
-| Ses / tarayıcı Notification API | ⏳ |
-| Bildirim tercihleri (ayarlar) | ⏳ |
-
----
-
-## Faz 3 — Onay Kuyruğu ✅
-
-- Assist modunda spam/arşiv/taşıma → onay kuyruğu
-- Otopilot: güvenli aksiyonlar direkt, riskliler kuyruk
-- API: `GET /ai/approvals`, `POST …/approve`, `POST …/reject`
-- UI: **Onay** sekmesi
-
----
-
-## Faz 4 — VIP & Tehdit (devam)
-
-| Görev | Durum |
-|-------|--------|
-| VIP liste CRUD | ✅ |
-| Triage VIP → high priority | ✅ |
-| Dolandırıcılık birleşik skor | ⏳ |
-| Bounce AI özeti banner | ⏳ |
-| 24 saat triage widget | ⏳ |
-
----
-
-## Faz 5 — Tam Otonomi
-
-- Kural önerisi (“3 kez arşivledin”)
-- Zamanlanmış brifing saati (profilde var, UI iyileştirme)
-- Audit log (AI IMAP/SMTP aksiyonları)
-- API maliyet takibi
+| Faz | İçerik | Durum |
+|-----|--------|-------|
+| **0** | Temel ajan: triage, organize, kurallar, digest, Celery, AI panel | ✅ |
+| **1** | Akıllı yanıt: draft, send, yanıt bekleyenler | ✅ |
+| **2** | Uygulama içi bildirim: SSE `approval_update`, toast, sesli uyarı, tarayıcı `Notification` API ve bildirim tercihleri | ✅ |
+| **3** | Onay kuyruğu: `MailAiPendingAction`, onayla/reddet, assist & otopilot modu, prompt-injection güvenliği | ✅ |
+| **4** | VIP gönderenler (`MailVipSender`), birleşik dolandırıcılık/tehdit skoru (`0–100`), bounce çözüm önerisi + AI açıklaması, 24s triage widget | ✅ |
+| **5** | Kural önerileri (`GET /ai/rule-suggestions`), zamanlanmış brifing (günlük/haftalık + UTC saat UI), AI Audit Log (`MailAiAuditLog`), API token/maliyet takibi (`MailAiUsageLog`) | ✅ |
+| **UI v5** | Modern webmail: ajan komut çubuğu, onay sekmesi, masaüstü AI docking, kart tasarım | ✅ |
 
 ---
 
@@ -63,13 +24,7 @@
 
 ```bash
 docker exec jir_django python manage.py migrate
-docker compose restart django celery_worker celery_beat
+docker compose restart django celery celery-beat
 ```
 
-Webmail cache: `?v=20260829e`
-
----
-
-## Sıradaki adım
-
-**Faz 4** tamamlama (tehdit skoru + bounce) ve **Faz 5** audit log.
+Webmail cache: `?v=20261226a`

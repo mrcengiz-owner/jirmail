@@ -101,15 +101,28 @@ def _folder_is_inbound(folder: str) -> bool:
 
 
 def _message_to_api(m: MailMessageCache, account: MailAccount, folder: str) -> dict:
+    from webmail.ai.threat import compute_threat_score
+
     inbound = _folder_is_inbound(folder)
     sender = sender_info_from_cache_row(m, account.email, is_inbound=inbound)
+    ai_meta = m.ai_meta if isinstance(getattr(m, 'ai_meta', None), dict) else {}
+    threat = compute_threat_score(
+        sender=sender,
+        ai_meta=ai_meta,
+        subject=m.subject or '',
+        from_addr=m.from_addr or '',
+    ) if inbound else {'score': 0, 'level': 'low', 'reasons': []}
+    import re as _re
+    norm_subj = _re.sub(r'^(?:(?:re|fwd|fw|ynt|ilt)\s*:\s*)+', '', (m.subject or '').strip(), flags=_re.I).lower()
     return {
         'uid': m.uid,
         'subject': m.subject,
+        'thread_key': norm_subj[:120] or f'uid-{m.uid}',
         'from': sender.get('display') or m.from_addr,
         'from_name': sender.get('from_name') or m.from_name,
         'from_addr': sender.get('from_email') or m.from_addr,
         'to': m.to_addr,
+        'cc': m.cc_addr,
         'date': m.date.isoformat() if m.date else None,
         'is_seen': m.is_seen,
         'is_flagged': m.is_flagged,
@@ -126,19 +139,26 @@ def _message_to_api(m: MailMessageCache, account: MailAccount, folder: str) -> d
         'sender_reply_to': sender.get('reply_to'),
         'sender_return_path': sender.get('return_path'),
         'auth': sender.get('auth') or {},
-        'ai_meta': m.ai_meta if isinstance(getattr(m, 'ai_meta', None), dict) else {},
+        'threat': threat,
+        'ai_meta': ai_meta,
     }
 
 
 def _get_account_and_password(request: HttpRequest):
-    """Session'dan giriş yapan mail hesabını ve (şifreli) parolasını al."""
+    """Session'dan giriş yapan aktif mail hesabını ve (şifreli) parolasını al."""
     from jir_core.session_secrets import get_mail_password
 
+    if not request.session.get('is_logged_in'):
+        return None, ''
     account_id = request.session.get('account_id')
     password = get_mail_password(request.session)
     if not account_id or not password:
         return None, ''
-    account = MailAccount.objects.select_related('domain').filter(id=account_id).first()
+    account = (
+        MailAccount.objects.select_related('domain')
+        .filter(id=account_id, is_active=True, domain__is_active=True)
+        .first()
+    )
     if account and password:
         try:
             from webmail.credential_cache import cache_account_password
@@ -431,10 +451,15 @@ def download_attachment(request: HttpRequest, uid: int, index: int, folder: str 
         imap_folder = resolve_imap_folder(account, password, folder)
         att = fetch_attachment_by_index(account, password, imap_folder, uid, index)
         filename = att.get('filename') or 'attachment'
+        import re as _re
+        from urllib.parse import quote as _quote
+
         mime = att.get('mime_type') or 'application/octet-stream'
         data = att.get('data') or b''
+        safe_ascii = _re.sub(r'[^A-Za-z0-9._ -]', '_', os.path.basename(filename or 'attachment')).strip() or 'attachment'
+        encoded_name = _quote(os.path.basename(filename or 'attachment'), safe='')
         resp = HttpResponse(data, content_type=mime)
-        resp['Content-Disposition'] = f'attachment; filename="{filename}"'
+        resp['Content-Disposition'] = f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{encoded_name}'
         resp['Content-Length'] = str(len(data))
         return resp
     except Exception as exc:
@@ -616,6 +641,9 @@ def move(request: HttpRequest, uid: int, data: MoveSchema):
         src = resolve_imap_folder(account, password, data.folder)
         target = resolve_imap_folder(account, password, data.target)
         move_message(account, password, src, uid, target)
+        folder_obj = _find_folder_row(account, data.folder) or MailFolder.objects.filter(account=account, name=src).first()
+        if folder_obj:
+            MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
         return {'success': True}
     except Exception as exc:
         return {'success': False, 'message': str(exc)}
@@ -624,7 +652,7 @@ def move(request: HttpRequest, uid: int, data: MoveSchema):
 class BulkActionSchema(Schema):
     folder: str = 'INBOX'
     uids: list[int]
-    action: str  # seen | unseen | delete | star | unstar | spam | not_spam
+    action: str  # seen | unseen | delete | star | unstar | spam | not_spam | archive
 
 
 @router.post('/messages/bulk', summary='Toplu işlem')
@@ -635,57 +663,57 @@ def bulk_messages(request: HttpRequest, data: BulkActionSchema):
     if not data.uids:
         return {'success': False, 'message': 'UID listesi boş'}
 
+    from webmail.imap_client import bulk_delete_messages, bulk_move_messages, bulk_set_flags
+
+    clean_uids = [int(u) for u in data.uids if int(u) > 0]
+    if not clean_uids:
+        return {'success': True, 'processed': 0, 'errors': []}
+
     imap_folder = resolve_imap_folder(account, password, data.folder)
     folder_obj = _find_folder_row(account, data.folder) or MailFolder.objects.filter(
         account=account, name=imap_folder
     ).first()
-    ok = 0
-    errors = []
-    for uid in data.uids:
-        if uid < 0:
-            continue
-        try:
-            if data.action == 'seen':
-                set_flag(account, password, imap_folder, uid, '\\Seen', add=True)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_seen=True)
-            elif data.action == 'unseen':
-                set_flag(account, password, imap_folder, uid, '\\Seen', add=False)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_seen=False)
-            elif data.action == 'star':
-                set_flag(account, password, imap_folder, uid, '\\Flagged', add=True)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_flagged=True)
-            elif data.action == 'unstar':
-                set_flag(account, password, imap_folder, uid, '\\Flagged', add=False)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_flagged=False)
-            elif data.action == 'delete':
-                result = trash_or_delete_message(account, password, imap_folder, uid)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
-            elif data.action == 'archive':
-                target = resolve_imap_folder(account, password, 'Archive')
-                move_message(account, password, imap_folder, uid, target)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
-            elif data.action == 'spam':
-                target = resolve_imap_folder(account, password, 'Junk')
-                move_message(account, password, imap_folder, uid, target)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
-            elif data.action == 'not_spam':
-                target = resolve_imap_folder(account, password, 'INBOX')
-                move_message(account, password, imap_folder, uid, target)
-                if folder_obj:
-                    MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
-            else:
-                return {'success': False, 'message': f'Bilinmeyen işlem: {data.action}'}
-            ok += 1
-        except Exception as exc:
-            errors.append({'uid': uid, 'error': str(exc)})
-    return {'success': True, 'processed': ok, 'errors': errors}
+    try:
+        if data.action == 'seen':
+            ok = bulk_set_flags(account, password, imap_folder, clean_uids, '\\Seen', add=True)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_seen=True)
+        elif data.action == 'unseen':
+            ok = bulk_set_flags(account, password, imap_folder, clean_uids, '\\Seen', add=False)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_seen=False)
+        elif data.action == 'star':
+            ok = bulk_set_flags(account, password, imap_folder, clean_uids, '\\Flagged', add=True)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_flagged=True)
+        elif data.action == 'unstar':
+            ok = bulk_set_flags(account, password, imap_folder, clean_uids, '\\Flagged', add=False)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_flagged=False)
+        elif data.action == 'delete':
+            ok = bulk_delete_messages(account, password, imap_folder, clean_uids)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
+        elif data.action == 'archive':
+            target = resolve_imap_folder(account, password, 'Archive')
+            ok = bulk_move_messages(account, password, imap_folder, clean_uids, target)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
+        elif data.action == 'spam':
+            target = resolve_imap_folder(account, password, 'Junk')
+            ok = bulk_move_messages(account, password, imap_folder, clean_uids, target)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
+        elif data.action == 'not_spam':
+            target = resolve_imap_folder(account, password, 'INBOX')
+            ok = bulk_move_messages(account, password, imap_folder, clean_uids, target)
+            if folder_obj:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
+        else:
+            return {'success': False, 'message': f'Bilinmeyen işlem: {data.action}'}
+        return {'success': True, 'processed': ok, 'errors': []}
+    except Exception as exc:
+        return {'success': False, 'processed': 0, 'errors': [{'error': str(exc)}], 'message': str(exc)}
 
 
 class SaveDraftSchema(Schema):
@@ -800,6 +828,9 @@ def mail_quota(request: HttpRequest, outbound: bool = False):
         return {'success': False, 'message': 'Oturum yok'}
 
     if outbound:
+        from jir_core.dashboard_auth import session_has_panel_access
+        if not session_has_panel_access(request):
+            return {'success': False, 'message': 'Dış gönderim tanılaması için yönetici yetkisi gerekir.'}
         return _outbound_delivery_report()
 
     used = account.current_storage_bytes
@@ -957,6 +988,10 @@ class AgentProfileSchema(Schema):
     digest_enabled: Optional[bool] = None
     digest_frequency: Optional[str] = None
     digest_hour: Optional[int] = None
+    notify_sound: Optional[bool] = None
+    notify_browser: Optional[bool] = None
+    notify_urgent_only: Optional[bool] = None
+    monthly_budget_usd: Optional[float] = None
     triage_batch_size: Optional[int] = None
     organize_batch_size: Optional[int] = None
 
@@ -1050,6 +1085,9 @@ def diagnostics_outbound(request: HttpRequest):
     account, _ = _get_account_and_password(request)
     if not account:
         return {'success': False, 'message': 'Oturum yok'}
+    from jir_core.dashboard_auth import session_has_panel_access
+    if not session_has_panel_access(request):
+        return {'success': False, 'message': 'Dış gönderim tanılaması için yönetici yetkisi gerekir.'}
     return _outbound_delivery_report()
 
 
@@ -1072,8 +1110,10 @@ def get_settings(request: HttpRequest):
     account, _ = _get_account_and_password(request)
     if not account:
         return {'success': False, 'message': 'Oturum yok'}
+    from jir_core.field_crypto import decrypt_if_needed
+
     account = MailAccount.objects.select_related('domain').filter(pk=account.pk).first()
-    key = (account.ai_api_key or '').strip()
+    key = decrypt_if_needed((account.ai_api_key or '').strip())
     from webmail.client_setup import build_client_setup
 
     return {
@@ -1087,6 +1127,7 @@ def get_settings(request: HttpRequest):
         'api_key_hint': ('••••' + key[-4:]) if len(key) >= 4 else '',
         'ai_available': bool(account.ai_available),
         'domain_ai_enabled': bool(account.domain.ai_enabled),
+        'totp_enabled': bool(getattr(account, 'totp_enabled', False)),
         'providers': AI_PROVIDERS,
         'client_setup': build_client_setup(account_email=account.email),
     }
@@ -1097,14 +1138,19 @@ def patch_settings(request: HttpRequest, data: WebmailSettingsPatchSchema):
     account, _ = _get_account_and_password(request)
     if not account:
         return {'success': False, 'message': 'Oturum yok'}
+    from jir_core.field_crypto import encrypt_if_needed
+
     fields = []
     payload = data.dict(exclude_unset=True)
     if 'ai_api_key' in payload:
         key = (payload.pop('ai_api_key') or '').strip()
-        account.ai_api_key = key
+        account.ai_api_key = encrypt_if_needed(key) if key else ''
         fields.append('ai_api_key')
+    valid_providers = {p['id'] for p in AI_PROVIDERS}
     for attr, val in payload.items():
         if val is not None:
+            if attr == 'ai_provider' and str(val).strip().lower() not in valid_providers:
+                continue
             setattr(account, attr, val)
             fields.append(attr)
     if fields:
@@ -1210,10 +1256,18 @@ def schedule_mail(request: HttpRequest, data: ScheduleMailSchema):
         return {'success': False, 'message': 'Oturumda parola yok — yeniden giriş yapın.'}
 
     from datetime import datetime
+    from django.utils import timezone as dj_tz
     from webmail.models import ScheduledMail
+    from webmail.send_validation import validate_outbound_recipients
+
+    check = validate_outbound_recipients(account, data.to, data.cc or '', data.bcc or '')
+    if not check['ok']:
+        return {'success': False, 'message': check['message']}
 
     try:
         send_at = datetime.fromisoformat(data.send_at.replace('Z', '+00:00'))
+        if dj_tz.is_naive(send_at):
+            send_at = dj_tz.make_aware(send_at, dj_tz.get_current_timezone())
     except ValueError:
         return {'success': False, 'message': 'Geçersiz tarih formatı (ISO 8601 kullanın).'}
 
@@ -1489,6 +1543,10 @@ def _agent_profile_dict(profile) -> dict:
         'digest_enabled': profile.digest_enabled,
         'digest_frequency': profile.digest_frequency,
         'digest_hour': profile.digest_hour,
+        'notify_sound': bool(getattr(profile, 'notify_sound', False)),
+        'notify_browser': bool(getattr(profile, 'notify_browser', False)),
+        'notify_urgent_only': bool(getattr(profile, 'notify_urgent_only', True)),
+        'monthly_budget_usd': float(getattr(profile, 'monthly_budget_usd', 0.0) or 0.0),
         'triage_batch_size': profile.triage_batch_size,
         'organize_batch_size': profile.organize_batch_size,
         'last_triage_at': profile.last_triage_at.isoformat() if profile.last_triage_at else None,
@@ -1729,6 +1787,86 @@ def reply_send(request: HttpRequest, data: ReplySendSchema):
     )
 
 
+@router.get('/contacts', summary='Kişi rehberi otomatik tamamlama')
+def list_contacts(request: HttpRequest, q: str = ''):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from django.db.models import Q
+    from core.models import MailContact
+
+    qs = MailContact.objects.filter(account=account)
+    query = (q or '').strip()
+    if query:
+        qs = qs.filter(Q(email__icontains=query) | Q(name__icontains=query))
+    items = [{'email': c.email, 'name': c.name, 'frequency': c.frequency} for c in qs[:30]]
+    return {'success': True, 'contacts': items}
+
+
+@router.get('/messages/{uid}/ics', summary='E-postadan .ics takvim daveti indir')
+def download_message_ics(request: HttpRequest, uid: int, folder: str = 'INBOX'):
+    account, password = _get_account_and_password(request)
+    if not account:
+        return HttpResponse('Oturum yok', status=403)
+    from webmail.calendar_ics import build_ics_from_email
+    from webmail.deliverability import html_to_plain_text
+
+    imap_folder = resolve_imap_folder(account, password, folder)
+    folder_obj = _find_folder_row(account, folder) or MailFolder.objects.filter(account=account, name=imap_folder).first()
+    cached = MailMessageCache.objects.filter(folder=folder_obj, uid=uid).first() if folder_obj else None
+    subject = cached.subject if cached else 'Toplantı'
+    plain = ''
+    try:
+        body = fetch_message_body(account, password, imap_folder, uid)
+        plain = body.get('plain') or html_to_plain_text(body.get('html') or '')
+    except Exception:
+        plain = cached.snippet if cached else ''
+    ics = build_ics_from_email(subject=subject, body_text=plain, organizer_email=account.email)
+    resp = HttpResponse(ics, content_type='text/calendar; charset=utf-8')
+    resp['Content-Disposition'] = f'attachment; filename="jirmail-event-{uid}.ics"'
+    return resp
+
+
+@router.get('/ai/followups', summary='Yanıt bekleyen giden mailler (48s+ takip)')
+def ai_followup_list(request: HttpRequest, min_hours: int = 48):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from webmail.calendar_ics import list_followup_candidates
+
+    return {'success': True, 'items': list_followup_candidates(account, min_hours=max(1, min(720, int(min_hours))))}
+
+
+@router.get('/ai/audit', summary='AI aksiyon denetim günlüğü')
+def ai_audit_list(request: HttpRequest, limit: int = 50):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from webmail.ai.audit import list_ai_audit
+
+    return list_ai_audit(account, limit=limit)
+
+
+@router.get('/ai/usage', summary='AI API token ve maliyet özeti')
+def ai_usage_stats(request: HttpRequest, days: int = 30):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from webmail.ai.audit import usage_summary
+
+    return usage_summary(account, days=max(1, min(365, int(days))))
+
+
+@router.get('/ai/rule-suggestions', summary='Tekrarlanan aksiyonlardan AI kural önerileri')
+def ai_rule_suggestions(request: HttpRequest):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from webmail.ai.audit import suggest_rules_for_account
+
+    return suggest_rules_for_account(account)
+
+
 @router.get('/ai/agent/stats', summary='AI ajan istatistikleri')
 def agent_stats_api(request: HttpRequest):
     account, _ = _get_account_and_password(request)
@@ -1812,10 +1950,157 @@ def delete_vip(request: HttpRequest, vip_id: int):
     return {'success': n > 0}
 
 
+class TotpEnableSchema(Schema):
+    secret: str
+    code: str
+
+
+class TotpDisableSchema(Schema):
+    code: str = ''
+    password: str = ''
+
+
+class AppPasswordCreateSchema(Schema):
+    label: str
+
+
+@router.get('/security/status', summary='2FA ve Uygulama Parolaları durumu')
+def security_status(request: HttpRequest):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from core.models import MailAppPassword
+
+    items = [
+        {
+            'id': p.id,
+            'label': p.label,
+            'prefix': p.prefix,
+            'created_at': p.created_at.isoformat(),
+            'last_used_at': p.last_used_at.isoformat() if p.last_used_at else None,
+        }
+        for p in MailAppPassword.objects.filter(account=account, is_active=True)
+    ]
+    return {
+        'success': True,
+        'totp_enabled': bool(account.totp_enabled),
+        'backup_codes_remaining': len(account.totp_backup_codes or []),
+        'app_passwords': items,
+    }
+
+
+@router.post('/security/totp/setup', summary='2FA (TOTP) gizli anahtarı üret')
+def security_totp_setup(request: HttpRequest):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from jir_core.totp import generate_totp_secret, totp_uri
+
+    secret = generate_totp_secret()
+    return {
+        'success': True,
+        'secret': secret,
+        'otpauth_uri': totp_uri(secret, account.email),
+    }
+
+
+@router.post('/security/totp/enable', summary='2FA (TOTP) etkinleştir')
+def security_totp_enable(request: HttpRequest, data: TotpEnableSchema):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from jir_core.field_crypto import encrypt_if_needed
+    from jir_core.totp import generate_backup_codes, hash_backup_codes, verify_totp
+
+    secret = (data.secret or '').strip().upper()
+    if not verify_totp(secret, data.code):
+        return {'success': False, 'message': 'Doğrulama kodu geçersiz. Authenticator uygulamanızı kontrol edin.'}
+    backup_codes = generate_backup_codes(8)
+    account.totp_secret = encrypt_if_needed(secret)
+    account.totp_backup_codes = hash_backup_codes(backup_codes)
+    account.totp_enabled = True
+    account.save(update_fields=['totp_secret', 'totp_backup_codes', 'totp_enabled'])
+    return {
+        'success': True,
+        'message': '2FA başarıyla etkinleştirildi. Kurtarma kodlarını güvenli bir yere kaydedin.',
+        'backup_codes': backup_codes,
+    }
+
+
+@router.post('/security/totp/disable', summary='2FA (TOTP) devre dışı bırak')
+def security_totp_disable(request: HttpRequest, data: TotpDisableSchema):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    import bcrypt
+    from jir_core.field_crypto import decrypt_if_needed
+    from jir_core.totp import verify_totp
+
+    verified = False
+    if data.code and account.totp_secret:
+        verified = verify_totp(decrypt_if_needed(account.totp_secret), data.code)
+    if not verified and data.password:
+        try:
+            verified = bcrypt.checkpw(data.password.encode('utf-8'), account.password_hash.encode('utf-8'))
+        except Exception:
+            verified = False
+    if not verified:
+        return {'success': False, 'message': '2FA kapatmak için geçerli TOTP kodu veya hesap parolası gerekir.'}
+    account.totp_enabled = False
+    account.totp_secret = ''
+    account.totp_backup_codes = []
+    account.save(update_fields=['totp_enabled', 'totp_secret', 'totp_backup_codes'])
+    return {'success': True, 'message': '2FA devre dışı bırakıldı.'}
+
+
+@router.post('/security/app-passwords', summary='Uygulama parolası oluştur (IMAP/SMTP)')
+def security_create_app_password(request: HttpRequest, data: AppPasswordCreateSchema):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    import bcrypt
+    import secrets as _secrets
+    from core.models import MailAppPassword
+
+    label = (data.label or '').strip()[:100]
+    if not label:
+        return {'success': False, 'message': 'Etiket adı gerekli (ör. iPhone Mail, Outlook).'}
+    raw_secret = '-'.join(_secrets.token_hex(2) for _ in range(4))
+    hashed = bcrypt.hashpw(raw_secret.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    row = MailAppPassword.objects.create(
+        account=account,
+        label=label,
+        prefix=raw_secret[:4],
+        password_hash=hashed,
+        is_active=True,
+    )
+    return {
+        'success': True,
+        'id': row.id,
+        'label': row.label,
+        'password': raw_secret,
+        'message': 'Uygulama parolası oluşturuldu (yalnızca bu kez gösterilir).',
+    }
+
+
+@router.delete('/security/app-passwords/{app_pw_id}', summary='Uygulama parolasını iptal et')
+def security_revoke_app_password(request: HttpRequest, app_pw_id: int):
+    account, _ = _get_account_and_password(request)
+    if not account:
+        return {'success': False, 'message': 'Oturum yok'}
+    from core.models import MailAppPassword
+
+    n = MailAppPassword.objects.filter(account=account, pk=app_pw_id).update(is_active=False)
+    return {'success': n > 0, 'message': 'İptal edildi.' if n else 'Bulunamadı.'}
+
+
 def mail_stream(request: HttpRequest):
     """SSE endpoint — yeni mail push."""
+    from django.http import JsonResponse
+
+    if not request.session.get('is_logged_in'):
+        return JsonResponse({'success': False, 'message': 'Oturum yok'}, status=403)
     account_id = request.session.get('account_id')
-    if not account_id:
-        from django.http import JsonResponse
+    if not account_id or not MailAccount.objects.filter(id=account_id, is_active=True, domain__is_active=True).exists():
         return JsonResponse({'success': False, 'message': 'Oturum yok'}, status=403)
     return webmail_sse_response(int(account_id))

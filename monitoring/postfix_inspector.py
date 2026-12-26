@@ -12,7 +12,12 @@ from typing import Iterable
 from django.conf import settings
 
 
-POSTFIX_CONTAINER = 'jir_postfix'
+def _postfix_container_name() -> str:
+    try:
+        from management.docker_containers import merged_container_name
+        return merged_container_name('postfix') or 'jir_postfix'
+    except Exception:
+        return getattr(settings, 'JIR_CONTAINER_POSTFIX', 'jir_postfix') or 'jir_postfix'
 
 
 def _exec(cmd: list[str]) -> tuple[int, str]:
@@ -22,7 +27,7 @@ def _exec(cmd: list[str]) -> tuple[int, str]:
         docker_host = getattr(settings, 'DOCKER_HOST', 'unix:///var/run/docker.sock')
         client = docker.DockerClient(base_url=docker_host, timeout=30)
         try:
-            container = client.containers.get(POSTFIX_CONTAINER)
+            container = client.containers.get(_postfix_container_name())
             exec_result = container.exec_run(cmd, demux=False)
             output = exec_result.output.decode('utf-8', errors='replace') if exec_result.output else ''
             return exec_result.exit_code or 0, output
@@ -33,7 +38,7 @@ def _exec(cmd: list[str]) -> tuple[int, str]:
 
 
 _QUEUE_LINE_RE = re.compile(
-    r'^(?P<id>[A-F0-9]+)\s+'
+    r'^(?P<id>[A-F0-9]+)(?P<flag>[!*]?)\s+'
     r'(?P<size>\d+)\s+'
     r'(?P<date>\w{3}\s+\w{3}\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2})\s+'
     r'(?P<sender>\S+)'
@@ -58,15 +63,17 @@ def list_queue() -> list[dict]:
         if match:
             if current:
                 entries.append(current)
+            flag = match.group('flag') or ''
             current = {
-                'id': match.group('id').rstrip('!*'),
+                'id': match.group('id'),
                 'size': int(match.group('size')),
                 'date': match.group('date'),
                 'sender': match.group('sender'),
                 'recipients': [],
                 'reason': '',
-                'on_hold': stripped.startswith(match.group('id') + '!'),
-                'deferred': '!' in match.group('id') or '*' in match.group('id'),
+                'on_hold': flag == '!',
+                'active': flag == '*',
+                'deferred': flag == '',
             }
         elif current:
             if '@' in stripped and not stripped.startswith('('):

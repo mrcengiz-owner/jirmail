@@ -51,33 +51,40 @@ def sign_message_bytes(raw: bytes, account) -> tuple[bytes, dict[str, Any]]:
 
     try:
         domain = account.domain
-        priv = (domain.dkim_private_key or '').strip()
+        priv_raw = (domain.dkim_private_key or '').strip()
+        try:
+            from jir_core.field_crypto import decrypt_if_needed
+            priv = decrypt_if_needed(priv_raw)
+        except Exception:
+            priv = priv_raw
         selector = meta['selector']
         domain_name = (domain.name or '').strip().lower()
 
         import dkim
 
+        # RFC 6376: CRLF + relaxed/relaxed kanonizasyon — aktarım sırasında boşluk/sarım değişse de dkim=pass kalır
+        normalized_raw = raw.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+        headers_to_sign = [
+            b'From',
+            b'To',
+            b'Cc',
+            b'Reply-To',
+            b'Subject',
+            b'Message-ID',
+            b'Date',
+            b'MIME-Version',
+            b'Content-Type',
+        ]
         sig = dkim.sign(
-            raw,
+            normalized_raw,
             selector.encode(),
             domain_name.encode(),
             priv.encode() if isinstance(priv, str) else priv,
-            include_headers=[
-                b'From',
-                b'To',
-                b'Cc',
-                b'Subject',
-                b'Message-ID',
-                b'Date',
-                b'MIME-Version',
-                b'Content-Type',
-            ],
+            canonicalize=(b'relaxed', b'relaxed'),
+            include_headers=headers_to_sign,
         )
-        if b'\r\n\r\n' in raw:
-            head, body = raw.split(b'\r\n\r\n', 1)
-            signed = head + b'\r\n' + sig + b'\r\n\r\n' + body
-        else:
-            signed = sig + raw
+        # dkim.sign() sonunda CRLF bulunan "DKIM-Signature: ...\r\n" başlığı döner — doğrudan başa eklenir
+        signed = sig + normalized_raw
 
         if b'DKIM-Signature:' not in signed and b'dkim-signature:' not in signed.lower():
             status['reason'] = 'İmza üretildi ama mesaja eklenemedi'

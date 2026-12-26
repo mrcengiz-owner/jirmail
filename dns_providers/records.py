@@ -140,8 +140,8 @@ def build_mail_dns_records(
 
     from webmail.send_validation import build_spf_record
 
-    spf = build_spf_record(mail_host)
-    dmarc = f'v=DMARC1; p=none; rua=mailto:dmarc@{domain}; adkim=r; aspf=r'
+    spf = build_spf_record(mail_host, server_ip=ip or '')
+    dmarc = f'v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@{domain}; adkim=r; aspf=r'
     if domain_obj:
         # Model ile senkron tut (a:mail.host tercih edilir)
         if not domain_obj.spf_record or 'v=spf1' in domain_obj.spf_record:
@@ -167,6 +167,7 @@ def build_mail_dns_records(
     records.append(DNSRecord(name='@', type='MX', content=mail_host, ttl=3600, priority=10))
     records.append(DNSRecord(name='@', type='TXT', content=spf, ttl=3600))
     records.append(DNSRecord(name='_dmarc', type='TXT', content=dmarc, ttl=3600))
+    records.append(DNSRecord(name='_smtp._tls', type='TXT', content=f'v=TLSRPTv1; rua=mailto:postmaster@{domain}', ttl=3600))
 
     if domain_obj:
         dkim = parse_dkim_dns(domain_obj)
@@ -188,6 +189,7 @@ def records_as_dicts(records: list[DNSRecord]) -> list[dict[str, Any]]:
         ('MX', '@'): 'MX — gelen posta yönlendirmesi',
         ('TXT', '@'): 'SPF — yetkili gönderenler',
         ('TXT', '_dmarc'): 'DMARC politikası',
+        ('TXT', '_smtp._tls'): 'SMTP TLS-RPT raporlama',
         ('CNAME', 'autoconfig'): 'Thunderbird vb. otomatik yapılandırma',
         ('CNAME', 'autodiscover'): 'Outlook otomatik yapılandırma',
     }

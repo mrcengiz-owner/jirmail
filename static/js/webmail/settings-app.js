@@ -27,6 +27,15 @@ document.addEventListener('alpine:init', function() {
             message: '',
             messageOk: false,
             theme: 'dark',
+            totpEnabled: false,
+            backupCodesRemaining: 0,
+            totpSetupSecret: '',
+            totpVerifyCode: '',
+            totpBackupCodes: [],
+            totpDisableInput: '',
+            appPasswords: [],
+            newAppPwLabel: '',
+            createdAppPassword: '',
 
             init: function() {
                 var root = this.$el;
@@ -161,6 +170,100 @@ document.addEventListener('alpine:init', function() {
                         self.message = 'API anahtarı kaldırıldı';
                         self.messageOk = true;
                     }
+                });
+            },
+
+            loadSecurity: function() {
+                var self = this;
+                WmApi.json('/api/mail/security/status').then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.totpEnabled = !!r.data.totp_enabled;
+                        self.backupCodesRemaining = r.data.backup_codes_remaining || 0;
+                        self.appPasswords = r.data.app_passwords || [];
+                    }
+                });
+            },
+
+            startTotpSetup: function() {
+                var self = this;
+                WmApi.json('/api/mail/security/totp/setup', { method: 'POST' }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.totpSetupSecret = r.data.secret;
+                        self.totpBackupCodes = [];
+                    }
+                });
+            },
+
+            confirmTotpEnable: function() {
+                var self = this;
+                WmApi.json('/api/mail/security/totp/enable', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ secret: self.totpSetupSecret, code: self.totpVerifyCode })
+                }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.totpEnabled = true;
+                        self.totpSetupSecret = '';
+                        self.totpVerifyCode = '';
+                        self.totpBackupCodes = r.data.backup_codes || [];
+                        self.backupCodesRemaining = self.totpBackupCodes.length;
+                        self.message = r.data.message || '2FA etkinleştirildi.';
+                        self.messageOk = true;
+                    } else {
+                        self.message = (r.data && r.data.message) || 'Kod doğrulanamadı.';
+                        self.messageOk = false;
+                    }
+                });
+            },
+
+            disableTotp: function() {
+                var self = this;
+                if (!self.totpDisableInput.trim()) {
+                    self.message = 'Kod veya parola girin.';
+                    self.messageOk = false;
+                    return;
+                }
+                var val = self.totpDisableInput.trim();
+                var payload = /^\d{6}$/.test(val) ? { code: val } : { password: val };
+                WmApi.json('/api/mail/security/totp/disable', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.totpEnabled = false;
+                        self.totpDisableInput = '';
+                        self.totpBackupCodes = [];
+                        self.message = r.data.message || '2FA kapatıldı.';
+                        self.messageOk = true;
+                    } else {
+                        self.message = (r.data && r.data.message) || 'İşlem başarısız.';
+                        self.messageOk = false;
+                    }
+                });
+            },
+
+            createAppPassword: function() {
+                var self = this;
+                if (!self.newAppPwLabel.trim()) return;
+                WmApi.json('/api/mail/security/app-passwords', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ label: self.newAppPwLabel.trim() })
+                }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.createdAppPassword = r.data.password || '';
+                        self.newAppPwLabel = '';
+                        self.loadSecurity();
+                    }
+                });
+            },
+
+            revokeAppPassword: function(id) {
+                var self = this;
+                if (!confirm('Bu uygulama parolası iptal edilsin mi?')) return;
+                WmApi.json('/api/mail/security/app-passwords/' + id, { method: 'DELETE' }).then(function() {
+                    self.loadSecurity();
                 });
             }
         };

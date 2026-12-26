@@ -1,6 +1,7 @@
 """Dashboard / panel API yetkilendirmesi."""
 from __future__ import annotations
 
+import hmac
 import os
 from typing import Iterable
 
@@ -15,6 +16,9 @@ WEAK_LOCAL_KEYS = frozenset({
     'change-me',
     'CHANGE_ME',
     'GENERATE_A_LONG_RANDOM_STRING',
+    'GENERATE_A_RANDOM_KEY_HERE',
+    'uzun_rastgele_anahtar',
+    'jir-local-key-BURAYA-uzun-rastgele',
     'JirCode_Alpha_2026_Secure_Key_v1',
 })
 
@@ -68,7 +72,9 @@ def request_has_service_key(request: HttpRequest) -> bool:
         or request.META.get('HTTP_X_JIR_LOCAL_KEY')
         or ''
     ).strip()
-    return bool(provided) and provided == expected
+    if not provided or len(expected) < 8:
+        return False
+    return hmac.compare_digest(provided, expected)
 
 
 def _refresh_panel_flag_from_db(request: HttpRequest) -> bool | None:
@@ -150,10 +156,15 @@ def system_is_installed() -> bool:
         config = SystemConfig.objects.first()
         if config:
             return bool(config.is_installed)
+        # Tablo mevcut ama kayıt yoksa yerel flag dosyalarına bak
+        flag = os.path.join(settings.BASE_DIR, 'config', '.installed')
+        return os.path.exists(flag) or os.path.exists('/tmp/.jir-installed')
     except Exception:
-        pass
-    flag = os.path.join(settings.BASE_DIR, 'config', '.installed')
-    return os.path.exists(flag)
+        # DB geçici hatasında fail-closed (kurulu kabul et) ki installer/repair yetkisiz açılmasın.
+        flag = os.path.join(settings.BASE_DIR, 'config', '.installed')
+        if os.path.exists(flag) or os.path.exists('/tmp/.jir-installed'):
+            return True
+        return True
 
 
 def require_installer_access(
@@ -186,6 +197,12 @@ def safe_extract_tar(tar, destination: str, *, members: Iterable | None = None) 
     os.makedirs(dest, exist_ok=True)
     selected = members if members is not None else tar.getmembers()
     for member in selected:
+        if member.issym() or member.islnk():
+            link_target = os.path.realpath(
+                os.path.join(os.path.dirname(os.path.join(dest, member.name)), member.linkname)
+            )
+            if link_target != dest and not link_target.startswith(dest + os.sep):
+                raise ValueError(f'Güvensiz arşiv bağlantısı: {member.name} -> {member.linkname}')
         member_path = os.path.realpath(os.path.join(dest, member.name))
         if member_path != dest and not member_path.startswith(dest + os.sep):
             raise ValueError(f'Güvensiz arşiv yolu: {member.name}')

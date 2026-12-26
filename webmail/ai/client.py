@@ -97,9 +97,21 @@ def chat_completion(
     messages: list[dict[str, str]],
     provider: str = 'openrouter',
     timeout: float = 90.0,
+    account=None,
+    operation: str = 'chat',
 ) -> dict[str, Any]:
     if not api_key:
         raise ValueError('AI API anahtarı tanımlı değil')
+
+    if account is not None:
+        from webmail.ai.audit import is_budget_exceeded
+
+        exceeded, spent, limit = is_budget_exceeded(account)
+        if exceeded:
+            raise ValueError(
+                f'Aylık AI bütçe limiti aşıldı (${spent:.4f} / ${limit:.2f}). '
+                'AI Hub → Ajan ayarlarından limiti güncelleyebilirsiniz.'
+            )
 
     model = model or 'openai/gpt-4o-mini'
     url = OPENROUTER_URL
@@ -136,4 +148,15 @@ def chat_completion(
         raise ValueError('AI yanıtı boş')
     message = choices[0].get('message') or {}
     content = sanitize_ai_text(_extract_message_content(message))
-    return {'content': content, 'model': model, 'raw': data}
+    usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
+    if account is not None and usage:
+        from webmail.ai.audit import record_ai_usage
+
+        record_ai_usage(
+            account,
+            provider=provider,
+            model=model,
+            operation=operation,
+            usage=usage,
+        )
+    return {'content': content, 'model': model, 'usage': usage, 'raw': data}

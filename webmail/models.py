@@ -229,6 +229,10 @@ class MailAgentProfile(models.Model):
     digest_enabled = models.BooleanField(default=True)
     digest_frequency = models.CharField(max_length=16, choices=DIGEST_CHOICES, default=DIGEST_DAILY)
     digest_hour = models.PositiveSmallIntegerField(default=8, help_text='UTC saat (0-23)')
+    notify_sound = models.BooleanField(default=False, help_text='Uygulama içi sesli bildirim')
+    notify_browser = models.BooleanField(default=False, help_text='Tarayıcı Notification API bildirimi')
+    notify_urgent_only = models.BooleanField(default=True, help_text='Yalnızca acil veya onay bekleyen olaylarda bildir')
+    monthly_budget_usd = models.FloatField(default=0.0, help_text='Aylık AI bütçe limiti (USD; 0 = sınırsız)')
     triage_batch_size = models.PositiveSmallIntegerField(default=15)
     organize_batch_size = models.PositiveSmallIntegerField(default=25)
     last_triage_at = models.DateTimeField(null=True, blank=True)
@@ -326,3 +330,45 @@ class MailAiPendingAction(models.Model):
 
     def __str__(self):
         return f'{self.action_type} uid={self.uid} ({self.status})'
+
+
+class MailAiAuditLog(models.Model):
+    """AI / kural tarafından yürütülen IMAP/SMTP aksiyonlarının denetim kaydı."""
+
+    account = models.ForeignKey(MailAccount, on_delete=models.CASCADE, related_name='ai_audit_logs')
+    action_type = models.CharField(max_length=32, db_index=True)
+    source = models.CharField(max_length=24, default='ai')
+    uid = models.PositiveIntegerField(default=0)
+    folder = models.CharField(max_length=255, blank=True, default='INBOX')
+    target = models.CharField(max_length=255, blank=True, default='')
+    subject = models.CharField(max_length=998, blank=True, default='')
+    from_addr = models.CharField(max_length=500, blank=True, default='')
+    status = models.CharField(max_length=16, default='ok', db_index=True)
+    detail = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'Audit {self.action_type} ({self.status})'
+
+
+class MailAiUsageLog(models.Model):
+    """OpenRouter / OpenAI token ve tahmini maliyet takibi."""
+
+    account = models.ForeignKey(MailAccount, on_delete=models.CASCADE, related_name='ai_usage_logs')
+    provider = models.CharField(max_length=32, default='openrouter')
+    model = models.CharField(max_length=128, blank=True, default='')
+    operation = models.CharField(max_length=32, default='chat', db_index=True)
+    prompt_tokens = models.PositiveIntegerField(default=0)
+    completion_tokens = models.PositiveIntegerField(default=0)
+    total_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.FloatField(default=0.0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.model} {self.total_tokens} tok (${self.estimated_cost_usd:.5f})'

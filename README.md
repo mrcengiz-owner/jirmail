@@ -10,10 +10,10 @@ Jîr-Mail, **Postfix + Dovecot + PostgreSQL** mail yığınını tek tıkla kuru
 - **Multi-Tenant SaaS Yapısı** — `SystemConfig` tabanlı tier sistemi (Free / Pro / Enterprise) ile hesap limitleri
 - **Domain Yönetimi** — Otomatik DKIM (RSA 2048-bit) anahtar üretimi, SPF/DMARC kayıt önerileri, periyodik DNS doğrulama
 - **Hesap Yönetimi** — Bcrypt parola, rol bazlı yetkiler (FULL / SEND / RECV / BLOCK), kota, imza, auto-responder, mail forwarding
-- **Container Kontrolü** — Docker socket-proxy üzerinden güvenli (read-only API) container start/stop/restart
-- **Yedekleme** — DB dump + email vhosts + config dosyaları tek bir `tar.gz` arşivinde; Celery Beat ile zamanlanmış yedek
+- **Container Kontrolü** — Docker API üzerinden konteyner durum ve yönetim paneli (Compose/PaaS modunda salt izleme)
+- **Yedekleme** — DB dump (`pg_dump` / SQLite) + email vhosts + config dosyaları tek bir `tar.gz` arşivinde; panelden indirme/silme
 - **Sistem Uyarıları** — CPU/RAM/disk/mail kuyruğu/quota threshold'ları, periyodik kontrol, otomatik alert üretimi
-- **Webmail UI** — 3 sütunlu Gmail tarzı kullanıcı paneli (IMAP entegrasyonu planlanan aşamada)
+- **Webmail UI & AI Posta Ajanı** — 3 sütunlu IMAP/SMTP webmail, AI triage/organize/onay kuyruğu, tehdit skoru, audit log ve maliyet takibi
 
 ## Coolify / PaaS üretim kontrolü
 
@@ -95,8 +95,8 @@ docker exec dokploy-traefik wget -qO- http://127.0.0.1:8080/api/http/routers | g
 - Saf CSS (`static/css/main.css` + `brand.css`) — ek bileşenler için doğrudan CSS veya yeni bir stylesheet ekleyin
 
 **Altyapı**
-- Docker Compose (django, celery, celery-beat, postgres, redis, postfix, dovecot, docker-proxy)
-- Coolify deploy desteği
+- Docker Compose (`django`, `celery`, `celery-beat`, `postgres`, `redis`, `postfix`, `dovecot`)
+- Dokploy / Coolify deploy desteği + GitHub Actions CI (`.github/workflows/ci.yml`)
 
 ## Hızlı Başlangıç
 

@@ -25,7 +25,7 @@ postconf -e 'smtpd_relay_restrictions=permit_mynetworks,permit_sasl_authenticate
 rm -f /etc/postfix/allowed_senders /etc/postfix/allowed_senders.db 2>/dev/null || true
 
 _write_pgsql_cf /etc/postfix/pgsql-virtual-mailboxes.cf \
-  "SELECT CONCAT(a.email, ' ', d.name, '/', a.username, '/') AS mailbox FROM core_mailaccount a INNER JOIN core_maildomain d ON d.id = a.domain_id WHERE a.is_active = true AND d.is_active = true"
+  "SELECT CONCAT(d.name, '/', a.username, '/') AS mailbox FROM core_mailaccount a INNER JOIN core_maildomain d ON d.id = a.domain_id WHERE a.is_active = true AND d.is_active = true AND a.email = '%s' LIMIT 1"
 
 _write_pgsql_cf /etc/postfix/pgsql-virtual-domains.cf \
   "SELECT 1 FROM core_maildomain d INNER JOIN core_mailaccount a ON a.domain_id = d.id AND a.is_active = true WHERE d.is_active = true $(_jir_sql_exclude_reserved_domains) AND d.name='%s' LIMIT 1"
@@ -38,8 +38,15 @@ postconf -e 'virtual_gid_maps=static:5000'
 postconf -e 'virtual_transport=lmtp:inet:dovecot:24'
 postconf -e 'virtual_minimum_uid=5000'
 
+# Dovecot SASL (submission 587 kimlik doğrulaması — dahili jir_network üzerinden)
+postconf -e 'smtpd_sasl_type=dovecot'
+postconf -e 'smtpd_sasl_path=inet:dovecot:12345'
+postconf -e 'smtpd_sasl_auth_enable=yes'
+postconf -e 'broken_sasl_auth_clients=yes'
+
 if postconf -Mf submission/inet >/dev/null 2>&1; then
-  postconf -P submission/inet -e smtpd_tls_security_level=encrypt 2>/dev/null || true
+  postconf -P "submission/inet/smtpd_tls_security_level=encrypt" 2>/dev/null || true
+  postconf -P "submission/inet/smtpd_sasl_auth_enable=yes" 2>/dev/null || true
 fi
 
 _postfix_reload_if_running

@@ -1,9 +1,10 @@
 import os
 from celery import Celery
+from celery.schedules import crontab
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 
-app = Celery('jirmail')
+app = Celery('jirmail', include=['tls.renewal_task'])
 app.config_from_object('django.conf:settings', namespace='CELERY')
 app.autodiscover_tasks()
 
@@ -43,6 +44,14 @@ app.conf.beat_schedule = {
     },
     'ai-digest-hourly-check': {
         'task': 'webmail.ai_digest_scheduled',
-        'schedule': 3600.0,
+        'schedule': crontab(minute=0),
+    },
+    'run-scheduled-backups-hourly': {
+        'task': 'backup.run_scheduled_backups',
+        'schedule': crontab(minute=15),
+    },
+    'sync-active-webmail-inboxes-every-2-minutes': {
+        'task': 'webmail.sync_active_inboxes',
+        'schedule': 120.0,
     },
 }

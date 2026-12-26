@@ -2,9 +2,10 @@ from ninja import Router, Schema
 from ninja.errors import HttpError
 from jir_core.dashboard_auth import require_panel_api
 from django.conf import settings
+from django.utils import timezone
 from saas.models import Alert, AlertThreshold
 from core.models import MailAccount
-from datetime import datetime, timedelta
+from datetime import timedelta
 import psutil
 import subprocess
 import os
@@ -40,6 +41,15 @@ class AlertThresholdSchema(Schema):
     critical_threshold: float
     is_enabled: bool
     check_interval_minutes: int
+
+
+class AlertThresholdCreateSchema(Schema):
+    name: str
+    metric: str
+    warning_threshold: float = 70.0
+    critical_threshold: float = 90.0
+    is_enabled: bool = True
+    check_interval_minutes: int = 5
 
 
 class SystemMetricsSchema(Schema):
@@ -148,39 +158,49 @@ def evaluate_thresholds(metrics):
         current_value = threshold_map.get(threshold.metric, 0)
 
         if threshold.metric == 'storage_quota':
-            if len(current_value) >= threshold.critical_threshold:
+            warn_count = len(current_value) if isinstance(current_value, list) else 0
+            if warn_count >= threshold.warning_threshold:
+                sev = 'critical' if warn_count >= threshold.critical_threshold else 'warning'
                 existing = Alert.objects.filter(
-                    category='storage',
+                    category='disk',
+                    title='Depolama Kotası Aşıldı',
                     is_resolved=False,
-                    metric=threshold.metric
                 ).exists()
-
                 if not existing:
                     Alert.objects.create(
                         title="Depolama Kotası Aşıldı",
-                        message=f"{len(current_value)} kullanıcı depolama limitini aştı",
-                        severity='critical',
-                        category='storage',
-                        threshold_value=str(threshold.critical_threshold),
-                        current_value=str(len(current_value))
+                        message=f"{warn_count} kullanıcı depolama limitini aştı",
+                        severity=sev,
+                        category='disk',
+                        threshold_value=str(threshold.critical_threshold if sev == 'critical' else threshold.warning_threshold),
+                        current_value=str(warn_count),
                     )
                     alerts_created.append(threshold.metric)
         else:
-            if current_value >= threshold.critical_threshold:
+            if current_value >= threshold.warning_threshold:
+                sev = 'critical' if current_value >= threshold.critical_threshold else 'warning'
+                limit_val = threshold.critical_threshold if sev == 'critical' else threshold.warning_threshold
+                cat_map = {
+                    'disk_usage': 'disk',
+                    'memory_usage': 'memory',
+                    'cpu_usage': 'cpu',
+                    'mail_queue': 'mail',
+                    'failed_logins': 'security',
+                }
+                cat = cat_map.get(threshold.metric, 'system')
                 existing = Alert.objects.filter(
-                    category=threshold.metric.replace('_usage', ''),
-                    is_resolved=False
+                    category=cat,
+                    severity=sev,
+                    is_resolved=False,
                 ).exists()
-
                 if not existing:
-                    severity = 'critical' if current_value >= threshold.critical_threshold else 'warning'
                     Alert.objects.create(
-                        title=f"{threshold.name} Kritik Seviyede",
-                        message=f"{threshold.name}: {current_value}% (eşik: {threshold.critical_threshold}%)",
-                        severity=severity,
-                        category=threshold.metric.replace('_usage', ''),
-                        threshold_value=str(threshold.critical_threshold),
-                        current_value=str(current_value)
+                        title=f"{threshold.name} {'Kritik' if sev == 'critical' else 'Uyarı'} Seviyesinde",
+                        message=f"{threshold.name}: {current_value} (eşik: {limit_val})",
+                        severity=sev,
+                        category=cat,
+                        threshold_value=str(limit_val),
+                        current_value=str(current_value),
                     )
                     alerts_created.append(threshold.metric)
 
@@ -274,7 +294,7 @@ def resolve_alert(request, alert_id: int):
     try:
         alert = Alert.objects.get(id=alert_id)
         alert.is_resolved = True
-        alert.resolved_at = datetime.now()
+        alert.resolved_at = timezone.now()
         alert.save()
         return {"status": "success", "message": "Uyarı çözüldü"}
     except Alert.DoesNotExist:
@@ -286,7 +306,7 @@ def resolve_all_alerts(request):
     _require_panel(request)
     Alert.objects.filter(is_resolved=False).update(
         is_resolved=True,
-        resolved_at=datetime.now()
+        resolved_at=timezone.now()
     )
     return {"status": "success", "message": "Tüm uyarılar çözüldü"}
 
@@ -317,7 +337,7 @@ def get_thresholds(request):
 
 
 @router.post("/thresholds", summary="Uyarı Eşiği Oluştur")
-def create_threshold(request, data: AlertThresholdSchema):
+def create_threshold(request, data: AlertThresholdCreateSchema):
     _require_panel(request)
     try:
         threshold = AlertThreshold.objects.create(
@@ -334,7 +354,7 @@ def create_threshold(request, data: AlertThresholdSchema):
 
 
 @router.put("/thresholds/{threshold_id}", summary="Uyarı Eşiği Güncelle")
-def update_threshold(request, threshold_id: int, data: AlertThresholdSchema):
+def update_threshold(request, threshold_id: int, data: AlertThresholdCreateSchema):
     _require_panel(request)
     try:
         threshold = AlertThreshold.objects.get(id=threshold_id)

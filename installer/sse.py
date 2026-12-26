@@ -51,9 +51,11 @@ def event_stream(run_id: str, *, last_event_id: Optional[str] = None) -> Iterato
         yield f'event: error\ndata: {msg}\n\n'.encode('utf-8')
         return
 
-    last_heartbeat = time.time()
+    started_at = time.time()
+    max_duration = 1800  # 30 dk üst sınır (thread sızıntısı önleme)
+    last_heartbeat = started_at
     try:
-        while True:
+        while (time.time() - started_at) < max_duration:
             message = pubsub.get_message(timeout=1.0)
             if message and message.get('type') == 'message':
                 data = message.get('data')
@@ -71,6 +73,10 @@ def event_stream(run_id: str, *, last_event_id: Optional[str] = None) -> Iterato
     finally:
         try:
             pubsub.close()
+        except Exception:
+            pass
+        try:
+            r.close()
         except Exception:
             pass
 

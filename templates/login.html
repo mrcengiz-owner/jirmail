@@ -76,6 +76,17 @@
                     </div>
                 </div>
 
+                <div x-show="requiresTotp" x-cloak>
+                    <label for="totp_code" class="label">2FA Doğrulama Kodu</label>
+                    <input id="totp_code"
+                           type="text"
+                           x-model="totpCode"
+                           inputmode="numeric"
+                           autocomplete="one-time-code"
+                           placeholder="6 haneli kod veya kurtarma kodu"
+                           class="input font-mono">
+                </div>
+
                 <div x-show="errorMessage"
                      x-cloak
                      role="alert"
@@ -122,6 +133,8 @@ function loginForm() {
         timeoutId: null,
         emailError: false,
         passwordError: false,
+        requiresTotp: false,
+        totpCode: '',
 
         async login() {
             this.emailError = false;
@@ -157,7 +170,11 @@ function loginForm() {
                         'Content-Type': 'application/json',
                         'X-CSRFToken': csrfToken
                     },
-                    body: JSON.stringify({ email: this.email, password: this.password }),
+                    body: JSON.stringify({
+                        email: this.email,
+                        password: this.password,
+                        totp_code: this.totpCode || ''
+                    }),
                     signal: controller.signal
                 });
                 clearTimeout(this.timeoutId);
@@ -168,7 +185,10 @@ function loginForm() {
 
                 const data = await res.json();
 
-                if (data.status === 'success') {
+                if (data.status === 'totp_required' || data.requires_totp) {
+                    this.requiresTotp = true;
+                    this.errorMessage = data.message || '2FA doğrulama kodunu girin.';
+                } else if (data.status === 'success') {
                     if (data.role_display && window.showToast) {
                         var dest = data.can_access_panel ? 'yönetim paneline' : 'webmail\'e';
                         window.showToast(data.role_display + ' — ' + dest + ' yönlendiriliyorsunuz', 'success');

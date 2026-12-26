@@ -21,12 +21,13 @@ STACK_VOLUME_NAMES: tuple[str, ...] = (
     'jir_redis_data',
     'jir_postfix_data',
     'jir_mail_data',
+    'jir_media_data',
     'jir_mail_tls',
-    'jir_config_data',
 )
 
 CONFIG_DIR = Path(getattr(settings, 'BASE_DIR', Path('/app'))) / 'config'
 INSTALLED_FLAG = CONFIG_DIR / '.installed'
+TMP_INSTALLED_FLAG = Path('/tmp/.jir-installed')
 DB_CONFIG_JSON = CONFIG_DIR / 'db_config.json'
 OUTBOUND_STATE = CONFIG_DIR / 'outbound_delivery.json'
 
@@ -52,7 +53,7 @@ def _stack_container_names() -> list[str]:
 def clear_install_artifacts() -> list[str]:
     """Kurulum bayrakları ve önbellek dosyaları."""
     removed: list[str] = []
-    for path in (INSTALLED_FLAG, DB_CONFIG_JSON, OUTBOUND_STATE):
+    for path in (INSTALLED_FLAG, TMP_INSTALLED_FLAG, DB_CONFIG_JSON, OUTBOUND_STATE):
         try:
             if path.is_file():
                 path.unlink()
@@ -87,20 +88,18 @@ def tear_down_stack(*, remove_volumes: bool = True) -> dict[str, Any]:
         return {'ok': False, 'error': f'Docker erişilemiyor: {exc}', 'containers': [], 'volumes': []}
 
     try:
-        # Önce worker/mail, django en sonda
+        # Önce django dışındaki tüm konteynerleri durdur/sil, ardından volume'ları sil, en son django'yu durdur
         order = _stack_container_names()
-        if order:
-            django_name = None
-            try:
-                from management.docker_containers import merged_container_name
+        django_name = None
+        try:
+            from management.docker_containers import merged_container_name
 
-                django_name = merged_container_name('django')
-            except Exception:
-                pass
-            if django_name in order:
-                order = [n for n in order if n != django_name] + [django_name]
+            django_name = merged_container_name('django')
+        except Exception:
+            pass
+        non_django = [n for n in order if n != django_name]
 
-        for name in order:
+        for name in non_django:
             entry = {'name': name, 'ok': False}
             try:
                 c = client.containers.get(name)
@@ -133,6 +132,23 @@ def tear_down_stack(*, remove_volumes: bool = True) -> dict[str, Any]:
                     vent['message'] = str(exc)
                     report['ok'] = False
                 report['volumes'].append(vent)
+
+        if django_name and django_name in order:
+            entry = {'name': django_name, 'ok': False}
+            try:
+                c = client.containers.get(django_name)
+                c.stop(timeout=15)
+                c.remove(force=True)
+                entry['ok'] = True
+                entry['action'] = 'removed'
+            except docker.errors.NotFound:
+                entry['action'] = 'not_found'
+                entry['ok'] = True
+            except Exception as exc:
+                entry['action'] = 'error'
+                entry['message'] = str(exc)
+                report['ok'] = False
+            report['containers'].append(entry)
     finally:
         if client:
             try:
@@ -186,7 +202,11 @@ def run_factory_reset(
             )
         else:
             try:
-                _docker_client().ping()
+                c = _docker_client()
+                try:
+                    c.ping()
+                finally:
+                    c.close()
                 _schedule_stack_teardown(remove_volumes=remove_volumes)
                 report['stack'] = {
                     'scheduled': True,

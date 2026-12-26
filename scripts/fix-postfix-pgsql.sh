@@ -49,7 +49,7 @@ _gmail_routing_bad() {
 
 _force_write_maps() {
   _write /etc/postfix/pgsql-virtual-mailboxes.cf \
-    "SELECT CONCAT(a.email, ' ', d.name, '/', a.username, '/') AS mailbox FROM core_mailaccount a INNER JOIN core_maildomain d ON d.id = a.domain_id WHERE a.is_active = true AND d.is_active = true"
+    "SELECT CONCAT(d.name, '/', a.username, '/') AS mailbox FROM core_mailaccount a INNER JOIN core_maildomain d ON d.id = a.domain_id WHERE a.is_active = true AND d.is_active = true AND a.email = '%s' LIMIT 1"
   _write /etc/postfix/pgsql-virtual-domains.cf \
     "SELECT 1 FROM core_maildomain d INNER JOIN core_mailaccount a ON a.domain_id = d.id AND a.is_active = true WHERE d.is_active = true $_excl AND d.name='%s' LIMIT 1"
   _write /etc/postfix/pgsql-transport-maps.cf \

@@ -15,7 +15,7 @@ from django.http import StreamingHttpResponse
 
 def _docker_client():
     import docker
-    return docker.DockerClient(base_url=getattr(settings, 'DOCKER_HOST', 'unix://var/run/docker.sock'), timeout=600)
+    return docker.DockerClient(base_url=getattr(settings, 'DOCKER_HOST', 'unix:///var/run/docker.sock'), timeout=600)
 
 
 def tail_container_logs(container_name: str, lines: int = 100) -> Iterator[bytes]:

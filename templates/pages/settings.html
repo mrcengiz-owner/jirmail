@@ -50,6 +50,13 @@
             dns: {
                 provider: 'manual',
                 api_token: '',
+                aws_access_key_id: '',
+                aws_secret_access_key: '',
+                region_name: 'us-east-1',
+                api_user: '',
+                api_key: '',
+                username: '',
+                client_ip: '',
                 token_hint: '',
                 configured: false,
             },
@@ -143,6 +150,9 @@
                     this.dns.configured = !!data.dns_credentials_configured;
                     this.dns.token_hint = data.dns_token_hint || '';
                     this.dns.api_token = '';
+                    this.dns.aws_access_key_id = '';
+                    this.dns.aws_secret_access_key = '';
+                    this.dns.api_key = '';
                     await this.loadDeploy();
                 } catch (e) {
                     this.error = e.message || 'Ağ hatası';
@@ -157,6 +167,23 @@
                 const mapPayload = {};
                 for (const sk of this.serviceKeys) {
                     mapPayload[sk] = (this.formMap[sk] || '').trim();
+                }
+                let dnsCreds = undefined;
+                if (this.dns.provider === 'cloudflare' && this.dns.api_token.trim()) {
+                    dnsCreds = { api_token: this.dns.api_token.trim() };
+                } else if (this.dns.provider === 'route53' && this.dns.aws_access_key_id.trim() && this.dns.aws_secret_access_key.trim()) {
+                    dnsCreds = {
+                        aws_access_key_id: this.dns.aws_access_key_id.trim(),
+                        aws_secret_access_key: this.dns.aws_secret_access_key.trim(),
+                        region_name: (this.dns.region_name || 'us-east-1').trim(),
+                    };
+                } else if (this.dns.provider === 'namecheap' && this.dns.api_user.trim() && this.dns.api_key.trim()) {
+                    dnsCreds = {
+                        api_user: this.dns.api_user.trim(),
+                        api_key: this.dns.api_key.trim(),
+                        username: (this.dns.username || this.dns.api_user).trim(),
+                        client_ip: (this.dns.client_ip || '').trim(),
+                    };
                 }
                 try {
                     const res = await fetch('/api/management/system-settings', {
@@ -173,9 +200,7 @@
                             dovecot_passdb_path: this.paths.dovecot_passdb_path,
                             backup_dir: this.paths.backup_dir,
                             dns_provider: this.dns.provider,
-                            dns_credentials: this.dns.api_token
-                                ? { api_token: this.dns.api_token.trim() }
-                                : undefined,
+                            dns_credentials: dnsCreds,
                         }),
                     });
                     const data = await res.json();
@@ -338,6 +363,38 @@
                         <span x-show="dns.configured">Kayıtlı token: <span class="font-mono text-primary-300" x-text="dns.token_hint || '***'"></span></span>
                         <span x-show="!dns.configured" class="text-warning-400">Henüz token kaydedilmemiş — domain DNS otomasyonu çalışmaz.</span>
                     </p>
+                </div>
+                <div x-show="dns.provider === 'route53'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="label text-xs">AWS Access Key ID</label>
+                        <input type="text" class="input font-mono text-sm" x-model="dns.aws_access_key_id" placeholder="AKIA...">
+                    </div>
+                    <div>
+                        <label class="label text-xs">AWS Secret Access Key</label>
+                        <input type="password" class="input font-mono text-sm" x-model="dns.aws_secret_access_key" placeholder="Boş bırakırsanız mevcut korunur">
+                    </div>
+                    <div class="sm:col-span-2">
+                        <label class="label text-xs">AWS Region</label>
+                        <input type="text" class="input font-mono text-sm" x-model="dns.region_name" placeholder="us-east-1">
+                    </div>
+                </div>
+                <div x-show="dns.provider === 'namecheap'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="label text-xs">Namecheap API User</label>
+                        <input type="text" class="input font-mono text-sm" x-model="dns.api_user" placeholder="api_user">
+                    </div>
+                    <div>
+                        <label class="label text-xs">Namecheap API Key</label>
+                        <input type="password" class="input font-mono text-sm" x-model="dns.api_key" placeholder="Boş bırakırsanız mevcut korunur">
+                    </div>
+                    <div>
+                        <label class="label text-xs">Username</label>
+                        <input type="text" class="input font-mono text-sm" x-model="dns.username" placeholder="Namecheap kullanıcı adı">
+                    </div>
+                    <div>
+                        <label class="label text-xs">Whitelisted Client IP</label>
+                        <input type="text" class="input font-mono text-sm" x-model="dns.client_ip" placeholder="Sunucu IP adresi">
+                    </div>
                 </div>
             </div>
         </section>

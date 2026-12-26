@@ -181,21 +181,37 @@ def batch_move_messages(account, password: str, action: dict[str, Any]) -> dict[
     if not pairs:
         return {'success': False, 'message': f'“{match_from or match_subject}” ile eşleşen mail yok.'}
 
+    from collections import defaultdict
+    from webmail.ai.audit import record_ai_audit
+    from webmail.imap_client import bulk_move_messages, resolve_imap_folder
+    from webmail.models import MailFolder, MailMessageCache
+
+    grouped: dict[str, list[int]] = defaultdict(list)
+    for uid, src_folder in pairs:
+        grouped[src_folder].append(int(uid))
+
     moved = 0
     errors = []
-    for uid, src_folder in pairs:
-        res = execute_imap_action(
-            account,
-            password,
-            folder=src_folder,
-            uid=uid,
-            action_type='move_folder',
-            action_target=target,
-        )
-        if res.get('success'):
-            moved += 1
-        else:
-            errors.append(res.get('message') or 'hata')
+    imap_target = resolve_imap_folder(account, password, target)
+    for src_folder, uids in grouped.items():
+        try:
+            imap_src = resolve_imap_folder(account, password, src_folder)
+            count = bulk_move_messages(account, password, imap_src, uids, imap_target)
+            moved += count
+            folder_obj = MailFolder.objects.filter(account=account, name=imap_src).first()
+            if folder_obj and count:
+                MailMessageCache.objects.filter(folder=folder_obj, uid__in=uids).update(is_deleted=True)
+            record_ai_audit(
+                account,
+                action_type='batch_move',
+                source='nl',
+                folder=imap_src,
+                target=imap_target,
+                detail=f'{count} mesaj taşındı ({match_from or match_subject})',
+                status='ok',
+            )
+        except Exception as exc:
+            errors.append(str(exc))
 
     msg = f'{moved} mail “{target_label}” klasörüne taşındı.'
     if errors and moved == 0:

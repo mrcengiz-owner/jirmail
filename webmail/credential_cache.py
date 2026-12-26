@@ -13,11 +13,17 @@ logger = logging.getLogger(__name__)
 _TTL = int(getattr(settings, 'WEBMAIL_CREDENTIAL_CACHE_TTL', 86400) or 86400)
 
 
+_REDIS_CLIENT = None
+
+
 def _redis():
-    return redis.Redis.from_url(
-        getattr(settings, 'CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0'),
-        decode_responses=True,
-    )
+    global _REDIS_CLIENT
+    if _REDIS_CLIENT is None:
+        _REDIS_CLIENT = redis.Redis.from_url(
+            getattr(settings, 'CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0'),
+            decode_responses=True,
+        )
+    return _REDIS_CLIENT
 
 
 def _key(account_id: int) -> str:

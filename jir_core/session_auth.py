@@ -7,6 +7,13 @@ from django.shortcuts import redirect
 
 
 def clear_mail_session(request: HttpRequest) -> None:
+    account_id = request.session.get('account_id')
+    if account_id:
+        try:
+            from webmail.credential_cache import clear_cached_account_password
+            clear_cached_account_password(int(account_id))
+        except Exception:
+            pass
     django_logout(request)
     request.session.flush()
 

@@ -34,6 +34,10 @@ Thumbs.db
 *.log
 logs/
 
+# Backups (asla git'e eklenmemeli — DB dump ve .env içerebilir)
+backups/
+*.tar.gz
+
 # Coolify
 coolify.json
 

@@ -112,15 +112,16 @@ def _build_trusted_origins() -> list[str]:
         seen.add(o)
         origins.append(o)
 
-    for item in (
-        'http://localhost:3000',
-        'http://localhost:8000',
-        'http://127.0.0.1:3000',
-        'http://127.0.0.1:8000',
-        'http://0.0.0.0:3000',
-        'http://0.0.0.0:8000',
-    ):
-        add(item)
+    if DEBUG:
+        for item in (
+            'http://localhost:3000',
+            'http://localhost:8000',
+            'http://127.0.0.1:3000',
+            'http://127.0.0.1:8000',
+            'http://0.0.0.0:3000',
+            'http://0.0.0.0:8000',
+        ):
+            add(item)
 
     env_csv = os.getenv('CSRF_TRUSTED_ORIGINS', '') or os.getenv('CORS_ALLOWED_ORIGINS', '')
     for part in env_csv.replace(';', ',').split(','):
@@ -140,14 +141,16 @@ def _build_trusted_origins() -> list[str]:
             add(_origin_from_url(raw))
             if not raw.startswith(('http://', 'https://')):
                 add(f'https://{raw.split("/")[0]}')
-                add(f'http://{raw.split("/")[0]}')
+                if DEBUG:
+                    add(f'http://{raw.split("/")[0]}')
 
     mail_host = os.getenv('MAIL_HOSTNAME', '').strip()
     mail_domain = os.getenv('MAIL_DOMAIN', '').strip()
     for host in (mail_host, f'mail.{mail_domain}' if mail_domain else ''):
         if host and '.' in host:
             add(f'https://{host}')
-            add(f'http://{host}')
+            if DEBUG:
+                add(f'http://{host}')
 
     return origins
 
@@ -281,7 +284,6 @@ TEMPLATES = [
 WSGI_APPLICATION = 'config.wsgi.application'
 
 import tempfile
-import os
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -368,11 +370,18 @@ STATICFILES_FINDERS = [
     'django.contrib.staticfiles.finders.AppDirectoriesFinder',
 ]
 
-import os
-if not DEBUG:
-    STATICFILES_STORAGE = 'whitenoise.storage.CompressedStaticFilesStorage'
-else:
-    STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'
+STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
+    'staticfiles': {
+        'BACKEND': (
+            'whitenoise.storage.CompressedStaticFilesStorage'
+            if not DEBUG
+            else 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        ),
+    },
+}
 
 WHITENOISE_USE_FINDERS = DEBUG
 WHITENOISE_AUTOREFRESH = DEBUG
@@ -381,38 +390,42 @@ WHITENOISE_MAX_AGE = 31536000 if not DEBUG else 0
 if not os.path.exists(STATIC_ROOT):
     os.makedirs(STATIC_ROOT, exist_ok=True)
 
-def get_jir_path(path_type='mail_data'):
+
+def get_jir_path(path_type='mail_data', *, query_db: bool = True):
     """
     SystemConfig'ten path bilgisini al. Yoksa environment variable'a bak.
     Yoksa default değer döndür.
     """
-    try:
-        from saas.models import SystemConfig
-        config = SystemConfig.objects.first()
-        if config:
-            if path_type == 'mail_data':
-                return config.mail_data_path or os.getenv('POSTFIX_MAIL_ROOT', '/var/mail/vhosts')
-            elif path_type == 'postfix_vmail':
-                return config.postfix_vmail_path or os.getenv('POSTFIX_VMAIL_PATH', '/etc/postfix/vmail_accounts')
-            elif path_type == 'dovecot_passdb':
-                return config.dovecot_passdb_path or os.getenv('DOVECOT_PASSDB_PATH', '/etc/dovecot/userdb')
-            elif path_type == 'backup':
-                return config.backup_dir or os.getenv('BACKUP_DIR', '/var/backups/jirmail')
-    except Exception:
-        pass
+    if query_db:
+        try:
+            from saas.models import SystemConfig
+            config = SystemConfig.objects.first()
+            if config:
+                if path_type == 'mail_data':
+                    return config.mail_data_path or os.getenv('POSTFIX_MAIL_ROOT', '/var/mail/vhosts')
+                elif path_type == 'postfix_vmail':
+                    return config.postfix_vmail_path or os.getenv('POSTFIX_VMAIL_PATH', '/etc/postfix/vmail_accounts')
+                elif path_type == 'dovecot_passdb':
+                    return config.dovecot_passdb_path or os.getenv('DOVECOT_PASSDB_PATH', '/etc/dovecot/userdb')
+                elif path_type == 'backup':
+                    return config.backup_dir or os.getenv('BACKUP_DIR', '/var/backups/jirmail')
+        except Exception:
+            pass
 
-    defaults = {
-        'mail_data': '/var/mail/vhosts',
-        'postfix_vmail': '/etc/postfix/vmail_accounts',
-        'dovecot_passdb': '/etc/dovecot/userdb',
-        'backup': '/var/backups/jirmail',
+    env_map = {
+        'mail_data': ('POSTFIX_MAIL_ROOT', '/var/mail/vhosts'),
+        'postfix_vmail': ('POSTFIX_VMAIL_PATH', '/etc/postfix/vmail_accounts'),
+        'dovecot_passdb': ('DOVECOT_PASSDB_PATH', '/etc/dovecot/userdb'),
+        'backup': ('BACKUP_DIR', '/var/backups/jirmail'),
     }
-    return os.getenv(f'{path_type.upper()}_PATH', defaults.get(path_type, '/var/mail/vhosts'))
+    env_key, default_val = env_map.get(path_type, ('POSTFIX_MAIL_ROOT', '/var/mail/vhosts'))
+    return os.getenv(env_key, default_val)
 
-POSTFIX_MAIL_ROOT = get_jir_path('mail_data')
-POSTFIX_VMAIL_PATH = get_jir_path('postfix_vmail')
-DOVECOT_PASSDB_PATH = get_jir_path('dovecot_passdb')
-BACKUP_DIR = get_jir_path('backup')
+# Import anında DB sorgusu yapma — env/default kullan, çalışma zamanında get_jir_path() çağrılabilir.
+POSTFIX_MAIL_ROOT = get_jir_path('mail_data', query_db=False)
+POSTFIX_VMAIL_PATH = get_jir_path('postfix_vmail', query_db=False)
+DOVECOT_PASSDB_PATH = get_jir_path('dovecot_passdb', query_db=False)
+BACKUP_DIR = get_jir_path('backup', query_db=False)
 
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', f'redis://{REDIS_HOST}:6379/0')
 CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', f'redis://{REDIS_HOST}:6379/0')

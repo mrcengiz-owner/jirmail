@@ -85,6 +85,11 @@ document.addEventListener('alpine:init', function() {
             agentRunning: false,
             agentStats: null,
             pendingApprovals: [],
+            aiAuditLogs: [],
+            aiRuleSuggestions: [],
+            followupList: [],
+            contacts: [],
+            newRule: { name: '', match_from: '', action_type: 'archive', action_target: '' },
             vipSenders: [],
             vipInput: '',
             aiReplyDraft: null,
@@ -311,8 +316,7 @@ document.addEventListener('alpine:init', function() {
             },
 
             canArchive: function() {
-                return ['inbox', 'spam', 'starred'].indexOf(this.currentFolder) >= 0 ||
-                    (this.currentFolder && this.currentFolder.indexOf('custom:') === 0);
+                return ['inbox', 'spam', 'starred', 'custom'].indexOf(this.currentFolder) >= 0;
             },
 
             isTrashFolder: function() {
@@ -321,17 +325,13 @@ document.addEventListener('alpine:init', function() {
 
             loadSpamUnread: function() {
                 var self = this;
-                WmApi.json('/api/mail/messages?folder=' + encodeURIComponent(FOLDER_MAP.spam) + '&page=1&page_size=1')
+                WmApi.json('/api/mail/messages?folder=' + encodeURIComponent(FOLDER_MAP.spam) + '&page=1&page_size=50')
                     .then(function(r) {
-                        if (!r.data || !r.data.success) return;
-                        WmApi.json('/api/mail/messages?folder=' + encodeURIComponent(FOLDER_MAP.spam) + '&page=1&page_size=50')
-                            .then(function(r2) {
-                                if (r2.data && r2.data.success) {
-                                    self.spamUnread = (r2.data.messages || []).filter(function(m) {
-                                        return !m.is_seen;
-                                    }).length;
-                                }
-                            });
+                        if (r.data && r.data.success) {
+                            self.spamUnread = (r.data.messages || []).filter(function(m) {
+                                return !m.is_seen;
+                            }).length;
+                        }
                     });
             },
 
@@ -450,6 +450,8 @@ document.addEventListener('alpine:init', function() {
                             from_name: m.from_name,
                             from_addr: m.from_addr || m.from,
                             from_display: m.from,
+                            to: m.to || '',
+                            cc: m.cc || '',
                             subject: m.subject || '(konu yok)',
                             preview: m.snippet || '',
                             date: m.date,
@@ -459,6 +461,7 @@ document.addEventListener('alpine:init', function() {
                             unread: !m.is_seen,
                             starred: m.is_flagged,
                             hasAttachments: m.has_attachments,
+                            threat: m.threat || { score: 0, level: 'low', reasons: [] },
                             ai_meta: m.ai_meta || {}
                         };
                     });
@@ -522,11 +525,11 @@ document.addEventListener('alpine:init', function() {
                 self.selectedMail = mail;
                 self.composeOpen = false;
                 self.mobileView = 'detail';
-                if (!mail.bodyLoaded && mail.uid > 0) {
+                if (!mail.bodyLoaded && mail.uid !== 0) {
                     WmApi.json('/api/mail/messages/' + mail.uid + '/body?folder=' +
                         encodeURIComponent(self.imapFolder()))
                         .then(function(r) {
-                            if (r.data.success) {
+                            if (r.data && r.data.success) {
                                 mail.body = r.data.html || '<pre>' + self.escapeHtml(r.data.plain || '') + '</pre>';
                                 mail.attachments = r.data.attachments || [];
                                 mail.bounceReport = r.data.bounce_report || null;
@@ -537,7 +540,7 @@ document.addEventListener('alpine:init', function() {
                             }
                         });
                 }
-                if (mail.unread) {
+                if (mail.unread && mail.uid > 0) {
                     mail.unread = false;
                     self.unreadCount = Math.max(0, self.unreadCount - 1);
                     WmApi.json('/api/mail/messages/' + mail.uid + '/flags', {
@@ -561,9 +564,7 @@ document.addEventListener('alpine:init', function() {
                         return;
                     }
                     if (mail.bodyLoaded && mail.body) {
-                        var tmp = document.createElement('div');
-                        tmp.innerHTML = mail.body || '';
-                        resolve((tmp.innerText || tmp.textContent || '').trim());
+                        resolve(self.htmlToPlainText(mail.body));
                         return;
                     }
                     WmApi.json('/api/mail/messages/' + mail.uid + '/body?folder=' +
@@ -573,9 +574,7 @@ document.addEventListener('alpine:init', function() {
                                 mail.body = r.data.html || '<pre>' + self.escapeHtml(r.data.plain || '') + '</pre>';
                                 mail.attachments = r.data.attachments || [];
                                 mail.bodyLoaded = true;
-                                var tmp = document.createElement('div');
-                                tmp.innerHTML = mail.body || '';
-                                resolve((tmp.innerText || tmp.textContent || r.data.plain || '').trim());
+                                resolve(self.htmlToPlainText(mail.body) || String(r.data.plain || '').trim());
                             } else {
                                 resolve('');
                             }
@@ -586,15 +585,15 @@ document.addEventListener('alpine:init', function() {
             openDraftInCompose: function(mail) {
                 var self = this;
                 self.ensureMailBody(mail).then(function(plain) {
-                    self.composeTo = '';
-                    self.composeCc = '';
+                    self.composeTo = mail.to || '';
+                    self.composeCc = mail.cc || '';
                     self.composeSubject = mail.subject || '';
                     self.draftUid = mail.uid;
                     self.openCompose();
                     self.$nextTick(function() {
                         if (self.quill) {
                             if (mail.body && mail.body.indexOf('<') >= 0) {
-                                self.quill.clipboard.dangerouslyPasteHTML(mail.body);
+                                self.quill.clipboard.dangerouslyPasteHTML(self.sanitizeHtml(mail.body));
                             } else {
                                 self.quill.setText(plain || '');
                             }
@@ -609,16 +608,43 @@ document.addEventListener('alpine:init', function() {
                 var idx = (att && att.index != null) ? att.index : index;
                 var url = '/api/mail/messages/' + self.selectedMail.uid + '/attachments/' + idx +
                     '?folder=' + encodeURIComponent(self.imapFolder());
-                window.open(url, '_blank');
+                window.open(url, '_blank', 'noopener,noreferrer');
+            },
+
+            _parseHtmlInert: function(html) {
+                if (!html) return null;
+                try {
+                    return new DOMParser().parseFromString(String(html), 'text/html');
+                } catch (e) {
+                    return null;
+                }
+            },
+
+            htmlToPlainText: function(html) {
+                if (!html) return '';
+                var doc = this._parseHtmlInert(html);
+                if (doc && doc.body) {
+                    return (doc.body.textContent || '').replace(/\s+/g, ' ').trim();
+                }
+                return String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
             },
 
             sanitizeHtml: function(html) {
                 if (!html) return '';
                 if (window.DOMPurify) {
+                    if (!window._wmPurifyHooked) {
+                        DOMPurify.addHook('afterSanitizeAttributes', function(node) {
+                            if (node.tagName === 'A' && node.getAttribute('href')) {
+                                node.setAttribute('target', '_blank');
+                                node.setAttribute('rel', 'noopener noreferrer');
+                            }
+                        });
+                        window._wmPurifyHooked = true;
+                    }
                     return DOMPurify.sanitize(html, {
                         USE_PROFILES: { html: true },
-                        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
-                        FORBID_ATTR: ['onerror', 'onload', 'onclick']
+                        FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link', 'svg', 'math'],
+                        ALLOW_DATA_ATTR: false
                     });
                 }
                 return this.escapeHtml(html).replace(/\n/g, '<br>');
@@ -641,9 +667,9 @@ document.addEventListener('alpine:init', function() {
                 self.$nextTick(function() { self.initQuill(); self.startDraftAutosave(); });
             },
 
-            closeCompose: function() {
+            closeCompose: function(skipDraft) {
                 var self = this;
-                if (self.composeTo || self.composeSubject || self.getEditorText()) {
+                if (!skipDraft && (self.composeTo || self.composeSubject || self.getEditorText())) {
                     self.saveDraft(false);
                 }
                 self.stopDraftAutosave();
@@ -913,7 +939,7 @@ document.addEventListener('alpine:init', function() {
                 };
 
                 self.stopDraftAutosave();
-                self.closeCompose();
+                self.closeCompose(true);
                 showToast('Mesaj arka planda gönderiliyor…', 'success');
 
                 var onQueued = function(d) {
@@ -1155,6 +1181,159 @@ document.addEventListener('alpine:init', function() {
                 });
             },
 
+            toggleBrowserNotifications: function() {
+                var self = this;
+                if (self.agentProfile && self.agentProfile.notify_browser && window.Notification && Notification.permission === 'default') {
+                    Notification.requestPermission().then(function(perm) {
+                        if (perm !== 'granted' && self.agentProfile) {
+                            self.agentProfile.notify_browser = false;
+                            showToast('Tarayıcı bildirim izni reddedildi.', 'warning');
+                        }
+                        self.saveAgentProfile();
+                    });
+                    return;
+                }
+                self.saveAgentProfile();
+            },
+
+            playNotifyChime: function() {
+                try {
+                    var Ctx = window.AudioContext || window.webkitAudioContext;
+                    if (!Ctx) return;
+                    var ctx = new Ctx();
+                    var osc = ctx.createOscillator();
+                    var gain = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.value = 660;
+                    gain.gain.value = 0.04;
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start();
+                    osc.stop(ctx.currentTime + 0.12);
+                } catch (e) { /* ignore */ }
+            },
+
+            notifyUser: function(title, body, isUrgent) {
+                var p = this.agentProfile || {};
+                if (p.notify_urgent_only && !isUrgent) return;
+                if (p.notify_sound) this.playNotifyChime();
+                if (p.notify_browser && window.Notification && Notification.permission === 'granted') {
+                    try { new Notification(title || 'Jîr-Mail', { body: body || '' }); } catch (e) { /* ignore */ }
+                }
+            },
+
+            loadAiAudit: function() {
+                var self = this;
+                WmApi.json('/api/mail/ai/audit?limit=20').then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.aiAuditLogs = r.data.items || [];
+                    }
+                });
+            },
+
+            loadRuleSuggestions: function() {
+                var self = this;
+                WmApi.json('/api/mail/ai/rule-suggestions').then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.aiRuleSuggestions = r.data.suggestions || [];
+                    }
+                });
+            },
+
+            acceptRuleSuggestion: function(sg) {
+                var self = this;
+                if (!sg) return;
+                WmApi.json('/api/mail/ai/rules', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: sg.name,
+                        match_from: sg.match_from || '',
+                        action_type: sg.action_type || 'archive',
+                        action_target: sg.action_target || '',
+                        enabled: true,
+                        priority: 100
+                    })
+                }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        showToast('Kural eklendi: ' + sg.name, 'success');
+                        self.loadAiRules();
+                        self.loadRuleSuggestions();
+                    }
+                });
+            },
+
+            createAiRule: function() {
+                var self = this;
+                if (!self.newRule.name.trim() || !self.newRule.match_from.trim()) {
+                    showToast('Kural adı ve gönderen ölçütü gerekli.', 'warning');
+                    return;
+                }
+                WmApi.json('/api/mail/ai/rules', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: self.newRule.name.trim(),
+                        match_from: self.newRule.match_from.trim(),
+                        action_type: self.newRule.action_type || 'archive',
+                        action_target: (self.newRule.action_target || '').trim(),
+                        enabled: true,
+                        priority: 100
+                    })
+                }).then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.newRule = { name: '', match_from: '', action_type: 'archive', action_target: '' };
+                        showToast('Kural eklendi.', 'success');
+                        self.loadAiRules();
+                    } else {
+                        showToast((r.data && r.data.message) || 'Kural eklenemedi.', 'error');
+                    }
+                });
+            },
+
+            toggleAiRule: function(rule) {
+                var self = this;
+                WmApi.json('/api/mail/ai/rules/' + rule.id, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !rule.enabled })
+                }).then(function() { self.loadAiRules(); });
+            },
+
+            deleteAiRule: function(ruleId) {
+                var self = this;
+                if (!window.confirm('Bu kural silinsin mi?')) return;
+                WmApi.json('/api/mail/ai/rules/' + ruleId, { method: 'DELETE' }).then(function() {
+                    showToast('Kural silindi.', 'success');
+                    self.loadAiRules();
+                });
+            },
+
+            loadFollowups: function() {
+                var self = this;
+                WmApi.json('/api/mail/ai/followups?min_hours=48').then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.followupList = r.data.items || [];
+                    }
+                });
+            },
+
+            loadContacts: function() {
+                var self = this;
+                if (self.contacts && self.contacts.length) return;
+                WmApi.json('/api/mail/contacts').then(function(r) {
+                    if (r.data && r.data.success) {
+                        self.contacts = r.data.contacts || [];
+                    }
+                });
+            },
+
+            downloadIcs: function(mail) {
+                if (!mail || !mail.uid || mail.uid <= 0) return;
+                var url = '/api/mail/messages/' + mail.uid + '/ics?folder=' + encodeURIComponent(this.imapFolder());
+                window.location.href = url;
+            },
+
             saveAgentProfile: function() {
                 var self = this;
                 if (!self.agentProfile) return;
@@ -1317,8 +1496,8 @@ document.addEventListener('alpine:init', function() {
                 self.openCompose();
                 self.$nextTick(function() {
                     if (self.quill && draft.body) {
-                        var html = draft.body_html || ('<p>' + draft.body.replace(/\n/g, '</p><p>') + '</p>');
-                        self.quill.clipboard.dangerouslyPasteHTML(html);
+                        var rawHtml = draft.body_html || ('<p>' + self.escapeHtml(draft.body).replace(/\n/g, '</p><p>') + '</p>');
+                        self.quill.clipboard.dangerouslyPasteHTML(self.sanitizeHtml(rawHtml));
                     }
                 });
             },
@@ -1561,7 +1740,7 @@ document.addEventListener('alpine:init', function() {
             handleAiAction: function(action, replyText, executed) {
                 var self = this;
                 if (!action || !action.intent) return;
-                if (executed && executed.success) return;
+                if (executed !== null && executed !== undefined) return;
                 var intent = (action.intent || 'chat').toLowerCase();
                 if (intent === 'chat') return;
                 if (intent === 'analyze') {
@@ -1574,12 +1753,20 @@ document.addEventListener('alpine:init', function() {
                     return;
                 }
 
-                var autoIntents = [
-                    'move', 'archive', 'spam', 'mark_read', 'batch_move', 'create_folder',
-                    'create_rule', 'organize_inbox', 'run_agent', 'triage_inbox', 'digest'
+                var safeAutoIntents = [
+                    'mark_read', 'create_folder', 'organize_inbox', 'run_agent', 'triage_inbox', 'digest'
                 ];
-                if (autoIntents.indexOf(intent) >= 0) {
+                if (safeAutoIntents.indexOf(intent) >= 0) {
                     self.executeAiAction(action);
+                    return;
+                }
+
+                var confirmIntents = ['move', 'archive', 'spam', 'batch_move', 'create_rule'];
+                if (confirmIntents.indexOf(intent) >= 0) {
+                    var label = self.aiIntentLabel ? self.aiIntentLabel(intent) : intent;
+                    if (window.confirm('AI şu işlemi uygulamak istiyor: ' + label + '. Onaylıyor musunuz?')) {
+                        self.executeAiAction(action);
+                    }
                     return;
                 }
 
@@ -1615,7 +1802,7 @@ document.addEventListener('alpine:init', function() {
                         self.openCompose();
                         self.$nextTick(function() {
                             if (self.quill) {
-                                self.quill.clipboard.dangerouslyPasteHTML(action.body);
+                                self.quill.clipboard.dangerouslyPasteHTML(self.sanitizeHtml(action.body));
                             }
                         });
                     }
@@ -1693,7 +1880,7 @@ document.addEventListener('alpine:init', function() {
                         self.openCompose();
                         self.$nextTick(function() {
                             if (self.quill) {
-                                self.quill.clipboard.dangerouslyPasteHTML(r.data.body);
+                                self.quill.clipboard.dangerouslyPasteHTML(self.sanitizeHtml(r.data.body));
                             }
                         });
                         showToast('Taslak editöre eklendi', 'success');
@@ -1804,9 +1991,8 @@ document.addEventListener('alpine:init', function() {
                 if (!mail || !this.isBounceMail(mail)) return '';
                 var text = '';
                 if (mail.body) {
-                    var tmp = document.createElement('div');
-                    tmp.innerHTML = mail.body;
-                    text = tmp.innerText || tmp.textContent || '';
+                    var doc = this._parseHtmlInert(mail.body);
+                    text = (doc && doc.body) ? (doc.body.textContent || '') : '';
                 }
                 var patterns = [
                     /Diagnostic-Code:\s*([^\n]+)/i,
@@ -1876,18 +2062,18 @@ document.addEventListener('alpine:init', function() {
             },
 
             isBodyLoading: function(mail) {
-                return !!(mail && mail.uid > 0 && !mail.bodyLoaded);
+                return !!(mail && mail.uid !== 0 && !mail.bodyLoaded);
             },
 
             hasMailBody: function(mail) {
                 if (!mail || !mail.bodyLoaded) return false;
                 var html = mail.body || '';
                 if (!String(html).trim()) return false;
-                var tmp = document.createElement('div');
-                tmp.innerHTML = html;
-                var text = (tmp.innerText || tmp.textContent || '').replace(/\s+/g, ' ').trim();
+                var doc = this._parseHtmlInert(html);
+                if (!doc || !doc.body) return String(html).trim().length > 0;
+                var text = (doc.body.textContent || '').replace(/\s+/g, ' ').trim();
                 if (text.length > 0) return true;
-                return !!tmp.querySelector('img, table, video, iframe');
+                return !!doc.body.querySelector('img, table, video');
             },
 
             attachmentKind: function(filename) {
@@ -1988,9 +2174,7 @@ document.addEventListener('alpine:init', function() {
                 var sub = sm.subject || '';
                 var snippet = '';
                 if (sm.bodyLoaded) {
-                    var tmp = document.createElement('div');
-                    tmp.innerHTML = sm.body || '';
-                    snippet = (tmp.innerText || tmp.textContent || '').slice(0, 1800);
+                    snippet = this.htmlToPlainText(sm.body || '').slice(0, 1800);
                 } else {
                     snippet = sm.preview || '';
                 }
@@ -2052,6 +2236,9 @@ document.addEventListener('alpine:init', function() {
                             self.onAgentCycleComplete(parsed.payload || {});
                         } else if (parsed.type === 'approval_update') {
                             self.onApprovalUpdate(parsed.payload || {});
+                            if ((parsed.payload || {}).event === 'pending_created') {
+                                self.notifyUser('Jîr-Mail — Onay Bekliyor', 'AI ajanı yeni bir aksiyon önerdi.', true);
+                            }
                         }
                     };
                 } catch (e) { /* ignore */ }

@@ -1,4 +1,5 @@
 from ninja import Router, Schema
+from ninja.errors import HttpError
 from django.conf import settings
 from django.db import connection
 from django.http import JsonResponse
@@ -106,6 +107,9 @@ def admin_login(request, data: LoginSchema):
 
 @router.get("/health", response={200: HealthStatusSchema}, summary="Sistem Sağlığı")
 def health_check(request):
+    from jir_core.dashboard_auth import require_panel_api
+
+    is_panel = require_panel_api(request) is None
     checks = {
         'database': False,
         'postfix': False,
@@ -120,7 +124,7 @@ def health_check(request):
     except Exception:
         pass
 
-    if os.getenv('JIR_COMPOSE_STACK') == '1':
+    if is_panel and os.getenv('JIR_COMPOSE_STACK') == '1':
         try:
             from management.mail_stack_health import verify_mail_stack
 
@@ -133,12 +137,9 @@ def health_check(request):
                     checks['dovecot'] = bool(chk.get('ok'))
                 elif cid == 'postfix_pgsql_cf' and chk.get('ok'):
                     checks['postfix'] = True
-                elif cid == 'panel_domain_hygiene':
-                    pass
         except Exception:
             pass
 
-    if os.getenv('JIR_COMPOSE_STACK') == '1':
         try:
             from management.outbound_connectivity import check_outbound_smtp
 
@@ -168,6 +169,22 @@ def health_check(request):
 
     core_ok = checks['database'] and checks['postfix'] and checks['dovecot']
     all_healthy = core_ok and checks.get('outbound_delivery', True)
+
+    if not is_panel:
+        return {
+            "status": "healthy" if core_ok else "degraded",
+            "database": checks['database'],
+            "postfix": checks['postfix'],
+            "dovecot": checks['dovecot'],
+            "outbound_delivery": True,
+            "outbound_mode": "",
+            "pending_migrations": 0,
+            "mail_repair_table": True,
+            "repair_route": True,
+            "repair_route_error": "",
+            "url_names_sample": [],
+            "code_version": "",
+        }
 
     pending_migrations = 0
     mail_repair_table = True
@@ -1170,8 +1187,8 @@ def get_system_specs(request):
     from jir_core.dashboard_auth import require_panel_api
     denied = require_panel_api(request)
     if denied:
-        return denied
-    cpu_percent = psutil.cpu_percent(interval=0.1)
+        raise HttpError(403, denied.get('message', 'Yetkisiz'))
+    host_cpu_percent = psutil.cpu_percent(interval=0.1)
     ram = psutil.virtual_memory()
     disk = psutil.disk_usage('/')
 
@@ -1193,7 +1210,7 @@ def get_system_specs(request):
                     is_running = state == 'running'
 
                     stats = container.stats(stream=False) if is_running else None
-                    cpu_percent = 0
+                    c_cpu_percent = 0.0
                     mem_usage = 0
                     mem_limit = 0
                     mem_percent = 0
@@ -1202,7 +1219,7 @@ def get_system_specs(request):
                         cpu_delta = stats['cpu_stats']['cpu_usage']['total_usage'] - stats['precpu_stats']['cpu_usage']['total_usage']
                         system_delta = stats['cpu_stats']['system_cpu_usage'] - stats['precpu_stats']['system_cpu_usage']
                         cpu_count = stats['cpu_stats'].get('online_cpus', 1)
-                        cpu_percent = (cpu_delta / system_delta * cpu_count * 100.0) if system_delta > 0 else 0
+                        c_cpu_percent = (cpu_delta / system_delta * cpu_count * 100.0) if system_delta > 0 else 0
 
                         mem_usage = stats['memory_stats'].get('usage', 0) / (1024 * 1024)
                         mem_limit = stats['memory_stats'].get('limit', 1) / (1024 * 1024)
@@ -1212,24 +1229,24 @@ def get_system_specs(request):
                         "container_id": container.short_id,
                         "container_name": container.name,
                         "status": state,
-                        "cpu_percent": round(cpu_percent, 2),
+                        "cpu_percent": round(c_cpu_percent, 2),
                         "ram_percent": round(mem_percent, 2),
                         "ram_usage_mb": round(mem_usage, 2),
                         "ram_limit_mb": round(mem_limit, 2),
                     })
 
                     if is_running:
-                        total_container_cpu += cpu_percent
+                        total_container_cpu += c_cpu_percent
                         total_container_ram_mb += mem_usage
-                except Exception as e:
+                except Exception:
                     continue
 
         client.close()
-    except Exception as e:
+    except Exception:
         pass
 
     return {
-        "cpu_percent": cpu_percent,
+        "cpu_percent": host_cpu_percent,
         "ram_percent": ram.percent,
         "ram_total_gb": round(ram.total / (1024**3), 2),
         "ram_used_gb": round(ram.used / (1024**3), 2),
@@ -1253,7 +1270,7 @@ def get_system_stats(request):
     from jir_core.dashboard_auth import require_panel_api
     denied = require_panel_api(request)
     if denied:
-        return denied
+        raise HttpError(403, denied.get('message', 'Yetkisiz'))
     from core.models import MailAccount, MailDomain
 
     active_domains = MailDomain.objects.filter(is_active=True).count()
@@ -1279,6 +1296,10 @@ class ContainerStatusSchema(Schema):
 
 @router.get("/container-status", response={200: list}, summary="Container Durumu")
 def get_container_status(request):
+    from jir_core.dashboard_auth import require_panel_api
+    denied = require_panel_api(request)
+    if denied:
+        raise HttpError(403, denied.get('message', 'Yetkisiz'))
     from management.compose_status import compose_stack_containers
 
     compose_list = compose_stack_containers()
@@ -1660,7 +1681,19 @@ class MailAccountSchema(Schema):
 
 @router.post("/restart-container/{container_name}", summary="Container Yeniden Başlat")
 def restart_container(request, container_name: str):
-    """Belirtilen Docker container'ını yeniden başlatır."""
+    """Belirtilen Docker container'ını yeniden başlatır (süper yönetici yetkisi gerekir)."""
+    from jir_core.dashboard_auth import require_panel_api
+    denied = require_panel_api(request)
+    if denied:
+        raise HttpError(403, denied.get('message', 'Yetkisiz'))
+
+    from installer.compose_mode import is_compose_stack
+    if is_compose_stack():
+        return {
+            "status": "error",
+            "message": "Compose stack modunda konteyner yaşam döngüsü Docker Compose / PaaS tarafından yönetilir.",
+        }
+
     raw = _normalize_docker_container_name(container_name)
     lk = raw.lower()
     quick_map = {
@@ -1789,11 +1822,19 @@ def create_mail_account(request, data: MailAccountSchema):
     if not config:
         return {"status": "error", "message": "Sistem konfigürasyonu bulunamadı!"}
 
+    from core.mail_domains import domain_hosting_error, normalize_domain, validate_username
+
     username = (data.username or '').strip().lower()
-    domain_name = (data.domain or '').strip().lower()
+    domain_name = normalize_domain(data.domain)
     password = data.password or ''
-    if not username or not domain_name or len(password) < 4:
-        return {"status": "error", "message": "Kullanıcı adı, domain ve parola (min 4) zorunludur."}
+    u_err = validate_username(username)
+    if u_err:
+        return {"status": "error", "message": u_err}
+    d_err = domain_hosting_error(domain_name)
+    if d_err:
+        return {"status": "error", "message": d_err}
+    if len(password) < 8:
+        return {"status": "error", "message": "Parola en az 8 karakter olmalıdır."}
 
     current_count = MailAccount.objects.count()
     if current_count >= config.max_accounts:

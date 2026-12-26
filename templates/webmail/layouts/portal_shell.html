@@ -8,7 +8,7 @@ shell_overlay (sayfa dışına taşan modal/toast).
 
 {% block body %}
 <div class="wm-portal-shell wm-v5"
-     :class="$store.wmPortal.sidebarCollapsed && 'is-sidebar-collapsed'"
+     :class="[$store.wmPortal.sidebarCollapsed && 'is-sidebar-collapsed'{% block shell_extra_classes %}{% endblock %}]"
      {% block shell_extra_attrs %}{% endblock %}>
   <div class="wm-portal-backdrop"
        x-show="$store.wmPortal.sidebarOpen" x-cloak

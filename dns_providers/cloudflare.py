@@ -179,8 +179,10 @@ class CloudflareProvider(DNSProvider):
         prefix = self._semantic_txt_prefix(content)
         if prefix:
             for item in existing:
-                if (item.get('content') or '').strip().startswith(prefix):
+                if (item.get('content') or '').strip().strip('"').startswith(prefix):
                     return item
+            # SPF/DMARC/DKIM için eşleşen kayıt yoksa ilgisiz TXT kaydının (örn. Google doğrulama) üzerine YAZMA
+            return None
         return existing[0]
 
     def _delete_record_by_id(self, zone_id: str, cf_zone: str, record_id: str) -> dict:

@@ -11,24 +11,11 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-MAILBOX_QUERY = (
-    "SELECT CONCAT(a.email, ' ', d.name, '/', a.username, '/') AS mailbox "
-    "FROM core_mailaccount a INNER JOIN core_maildomain d ON d.id = a.domain_id "
-    "WHERE a.is_active = true AND d.is_active = true"
-)
-DOMAIN_QUERY = (
-    "SELECT 1 FROM core_maildomain d "
-    "INNER JOIN core_mailaccount a ON a.domain_id = d.id AND a.is_active = true "
-    "WHERE d.is_active = true AND d.name NOT IN ('gmail.com', 'googlemail.com', "
-    "'outlook.com', 'hotmail.com', 'proton.me', 'protonmail.com') "
-    "AND d.name='%s' LIMIT 1"
-)
-TRANSPORT_QUERY = (
-    "SELECT 'lmtp:inet:dovecot:24' FROM core_maildomain d "
-    "INNER JOIN core_mailaccount a ON a.domain_id = d.id AND a.is_active = true "
-    "WHERE d.is_active = true AND d.name NOT IN ('gmail.com', 'googlemail.com') "
-    "AND d.name='%d' LIMIT 1"
-)
+from core.mail_domains import HOSTED_DOMAIN_SQL, HOSTED_DOMAIN_TRANSPORT_SQL, HOSTED_MAILBOX_SQL
+
+MAILBOX_QUERY = HOSTED_MAILBOX_SQL
+DOMAIN_QUERY = HOSTED_DOMAIN_SQL
+TRANSPORT_QUERY = HOSTED_DOMAIN_TRANSPORT_SQL
 
 
 def build_postfix_pgsql_cf(
@@ -249,7 +236,8 @@ def verify_mail_stack(*, fix: bool = False, healthcheck: bool = False) -> dict[s
     add("smtp", smtp_ok, f"SMTP {smtp_host}:{smtp_port} {'OK' if smtp_ok else 'erişilemiyor'}")
     add("imap", imap_ok, f"IMAP {imap_host}:{imap_port} {'OK' if imap_ok else 'erişilemiyor'}")
 
-    if fix and not smtp_ok:
+    # Yalnızca hem SMTP hem IMAP TLS başarısızsa PKI yenile (tek servis geçici restartında çalışan CA'yı bozma)
+    if fix and not smtp_ok and not imap_ok:
         try:
             from management.mail_tls import heal_mail_tls_pki, invalidate_mail_tls_ca_cache
 
@@ -270,7 +258,8 @@ def verify_mail_stack(*, fix: bool = False, healthcheck: bool = False) -> dict[s
         except Exception as exc:
             report["healed"].append({"service": "mail_tls", "ok": False, "error": str(exc)})
 
-    if fix and not smtp_ok:
+    # Yalnızca hem SMTP hem IMAP TLS başarısızsa PKI yenile (tek servis geçici restartında çalışan CA'yı bozma)
+    if fix and not smtp_ok and not imap_ok:
         try:
             healed_pf = ensure_postfix_running()
             report["healed"].append({"service": "postfix_ensure", **healed_pf})
@@ -406,7 +395,7 @@ def run_mail_stack_self_test() -> dict[str, Any]:
         db_host="postgres",
         db_port=5432,
         db_user="u",
-        db_pass="Murat1993.",
+        db_pass="TestPassExample123!",
         db_name="jir_mail_prod",
         query=MAILBOX_QUERY,
     )

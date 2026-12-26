@@ -43,6 +43,13 @@ service lmtp {
   }
 }
 
+# Postfix → Dovecot SASL (yalnızca dahili Docker ağı — host'a publish edilmez)
+service auth {
+  inet_listener {
+    port = 12345
+  }
+}
+
 passdb {
   driver = sql
   args = /etc/dovecot/dovecot-sql.conf.ext
@@ -66,6 +73,10 @@ protocol imap {
 }
 
 protocol pop3 {
+  mail_plugins = $mail_plugins quota
+}
+
+protocol lmtp {
   mail_plugins = $mail_plugins quota
 }
 

@@ -1906,3 +1906,160 @@ html.dark .wm-mail-body-frame { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.
   background: var(--wm-brand-soft);
   color: var(--wm-brand);
 }
+
+
+/* ——— Webmail Giriş Sayfası (/webmail/login/) ——— */
+.wm-login-page {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background:
+    radial-gradient(ellipse 60% 50% at 50% -10%, rgba(91, 108, 255, 0.18), transparent 70%),
+    var(--wm-bg, #f4f4f8);
+}
+html.dark .wm-login-page {
+  background:
+    radial-gradient(ellipse 60% 50% at 50% -10%, rgba(91, 108, 255, 0.24), transparent 70%),
+    #0f0f15;
+}
+.wm-login-card {
+  width: 100%;
+  max-width: 390px;
+  padding: 28px 24px;
+  border-radius: var(--wm-radius, 12px);
+  background: var(--wm-surface, #ffffff);
+  border: 1px solid var(--wm-border, #e5e7ee);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+.wm-login-card__brand {
+  text-align: center;
+  margin-bottom: 22px;
+}
+.wm-login-card__brand img {
+  width: 44px;
+  height: 44px;
+  margin: 0 auto 12px;
+  display: block;
+}
+.wm-login-card__brand h1 {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--wm-text, #1a1d2e);
+  margin: 0 0 4px;
+  letter-spacing: -0.01em;
+}
+.wm-login-card__brand h1 span {
+  color: var(--wm-brand, #5b6cff);
+}
+.wm-login-card__brand p {
+  font-size: 13px;
+  color: var(--wm-muted, #5b6175);
+  margin: 0;
+}
+.wm-form-group { margin-bottom: 14px; }
+.wm-form-group label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--wm-muted, #5b6175);
+  margin-bottom: 6px;
+}
+.wm-form-group input {
+  width: 100%;
+  padding: 10px 12px;
+  font-size: 14px;
+  border: 1px solid var(--wm-border, #e5e7ee);
+  border-radius: var(--wm-radius-sm, 8px);
+  background: var(--wm-surface-2, #f8f9fc);
+  color: var(--wm-text, #1a1d2e);
+  font-family: inherit;
+  box-sizing: border-box;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.wm-form-group input:focus {
+  outline: none;
+  border-color: var(--wm-brand, #5b6cff);
+  box-shadow: 0 0 0 3px rgba(91, 108, 255, 0.16);
+}
+.wm-input-error,
+.wm-form-group input.wm-input-error {
+  border-color: var(--wm-danger, #d83a3a) !important;
+}
+.wm-alert {
+  padding: 9px 12px;
+  border-radius: var(--wm-radius-sm, 8px);
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.wm-alert--error {
+  background: rgba(216, 58, 58, 0.09);
+  color: var(--wm-danger, #d83a3a);
+  border: 1px solid rgba(216, 58, 58, 0.22);
+}
+.wm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 18px;
+  border-radius: var(--wm-radius-sm, 8px);
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  border: none;
+  cursor: pointer;
+  transition: background-color 0.15s, transform 0.1s;
+}
+.wm-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.wm-btn-primary {
+  background: var(--wm-brand, #5b6cff);
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(91, 108, 255, 0.25);
+}
+.wm-btn-primary:hover:not(:disabled) { filter: brightness(0.94); }
+.wm-btn-secondary {
+  background: var(--wm-surface-2, #f8f9fc);
+  color: var(--wm-text, #1a1d2e);
+  border: 1px solid var(--wm-border, #e5e7ee);
+}
+.wm-w-full { width: 100%; }
+.wm-login-footer {
+  text-align: center;
+  margin: 16px 0 0;
+  font-size: 13px;
+  color: var(--wm-muted, #5b6175);
+}
+.wm-login-footer a {
+  color: var(--wm-brand, #5b6cff);
+  font-weight: 500;
+  text-decoration: none;
+}
+.wm-login-footer a:hover { text-decoration: underline; }
+
+/* Ayarlar yükleme göstergesi */
+.wm-settings-loading__spinner {
+  width: 24px;
+  height: 24px;
+  border: 2.5px solid var(--wm-border, #e5e7ee);
+  border-top-color: var(--wm-brand, #5b6cff);
+  border-radius: 9999px;
+  animation: wm-spin 0.7s linear infinite;
+  margin: 0 auto 8px;
+}
+@keyframes wm-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Özel klasör satır yapısı (nested button düzeltmesi) */
+.wm-sb-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.wm-sb-row-wrap .wm-sb-row {
+  flex: 1;
+  min-width: 0;
+}

@@ -137,8 +137,8 @@ def list_mail_accounts(request, key: str = None):
         "status": "success",
         "total": accounts.count(),
         "active_count": accounts.filter(is_active=True).count(),
-        "limit": config.max_accounts,
-        "tier": config.tier,
+        "limit": config.max_accounts if config else 0,
+        "tier": config.tier if config else 'FREE',
         "accounts": account_data
     }
 
@@ -150,8 +150,19 @@ def toggle_account(request, email: str, key: str = None):
 
     try:
         account = MailAccount.objects.get(email=email)
+        if account.is_active:
+            if account.is_bootstrap_admin():
+                return {"status": "error", "message": "Kurulum yöneticisi pasifleştirilemez."}
+            if account.role == MailRole.FULL_ACCESS and _active_full_admin_count() <= 1:
+                return {"status": "error", "message": "Son aktif süper yönetici pasifleştirilemez."}
         account.is_active = not account.is_active
-        account.save()
+        account.save(update_fields=['is_active'])
+        if not account.is_active:
+            try:
+                from webmail.credential_cache import clear_cached_account_password
+                clear_cached_account_password(account.id)
+            except Exception:
+                pass
 
         status_text = "Aktif" if account.is_active else "Pasif"
         return {"status": "success", "message": f"Hesap durumu {status_text} olarak güncellendi.", "is_active": account.is_active}
@@ -163,12 +174,14 @@ def toggle_account(request, email: str, key: str = None):
 def update_quota(request, email: str, key: str = None, data: QuotaUpdateSchema = None):
     if not check_panel_auth(request, key):
         return {"status": "error", "message": "Yetkiniz yok. Süper yönetici yetkisi gerekir."}
+    if data is None or data.quota_mb < 0:
+        return {"status": "error", "message": "Geçerli bir kota değeri (≥ 0 MB) girin."}
 
     try:
         account = MailAccount.objects.get(email=email)
         quota_bytes = 0 if data.quota_mb == 0 else data.quota_mb * 1024 * 1024
         account.quota_bytes = quota_bytes
-        account.save()
+        account.save(update_fields=['quota_bytes'])
 
         quota_display = "Sınırsız" if quota_bytes == 0 else f"{data.quota_mb} MB"
         return {"status": "success", "message": f"Kota {quota_display} olarak güncellendi.", "quota_bytes": quota_bytes}
@@ -224,6 +237,8 @@ def update_role(request, email: str, data: RoleUpdateSchema, key: str = None):
 def update_email_settings(request, email: str, key: str = None, data: EmailSettingsSchema = None):
     if not check_self_or_panel(request, email, key):
         return {"status": "error", "message": "Yetkisiz erişim!"}
+    if data is None:
+        return {"status": "error", "message": "Ayar verisi eksik."}
 
     try:
         account = MailAccount.objects.get(email=email)
@@ -283,24 +298,41 @@ def get_email_settings(request, email: str, key: str = None):
 def update_account(request, email: str, key: str = None, data: AccountUpdateSchema = None):
     if not check_self_or_panel(request, email, key):
         return {"status": "error", "message": "Yetkisiz erişim!"}
+    if data is None:
+        return {"status": "error", "message": "Güncelleme verisi eksik."}
+
+    from core.mail_domains import validate_username
 
     try:
         account = MailAccount.objects.get(email=email)
 
         if data.username is not None:
-            account.username = data.username
-            new_email = f"{data.username}@{account.domain.name}".lower()
-            if new_email != email:
+            clean_user = (data.username or '').strip().lower()
+            err = validate_username(clean_user)
+            if err:
+                return {"status": "error", "message": err}
+            account.username = clean_user
+            new_email = f"{clean_user}@{account.domain.name}".lower()
+            if new_email != email.lower():
                 existing = MailAccount.objects.filter(email=new_email).exclude(id=account.id).first()
                 if existing:
                     return {"status": "error", "message": "Bu e-posta adresi zaten kullanımda."}
                 update_postfix_vmail(email, action="remove")
                 account.email = new_email
                 update_postfix_vmail(new_email, action="add")
+                if (request.session.get('email') or '').lower() == email.lower():
+                    request.session['email'] = new_email
 
         if data.password is not None and data.password:
+            if len(data.password) < 8:
+                return {"status": "error", "message": "Parola en az 8 karakter olmalıdır."}
             salt = bcrypt.gensalt()
             account.password_hash = bcrypt.hashpw(data.password.encode('utf-8'), salt).decode('utf-8')
+            try:
+                from webmail.credential_cache import clear_cached_account_password
+                clear_cached_account_password(account.id)
+            except Exception:
+                pass
 
         account.save()
 
@@ -325,6 +357,11 @@ def delete_account(request, email: str, key: str = None):
             return {"status": "error", "message": "Kurulum yöneticisi silinemez."}
         if account.role == MailRole.FULL_ACCESS and _active_full_admin_count() <= 1:
             return {"status": "error", "message": "Son süper yönetici silinemez."}
+        try:
+            from webmail.credential_cache import clear_cached_account_password
+            clear_cached_account_password(account.id)
+        except Exception:
+            pass
         update_postfix_vmail(email, action="remove")
         account.delete()
 
@@ -370,6 +407,19 @@ def create_mail_account(request, data: MailAccountSchema, key: str = None):
     if not check_panel_auth(request, key):
         return {"status": "error", "message": "Yetkiniz yok. Süper yönetici yetkisi gerekir."}
 
+    from core.mail_domains import domain_hosting_error, normalize_domain, validate_username
+
+    clean_user = (data.username or '').strip().lower()
+    clean_domain = normalize_domain(data.domain)
+    u_err = validate_username(clean_user)
+    if u_err:
+        return {"status": "error", "message": u_err}
+    d_err = domain_hosting_error(clean_domain)
+    if d_err:
+        return {"status": "error", "message": d_err}
+    if not data.password or len(data.password) < 8:
+        return {"status": "error", "message": "Parola en az 8 karakter olmalıdır."}
+
     config = SystemConfig.objects.first()
     if not config:
         return {"status": "error", "message": "Sistem yapılandırması bulunamadı."}
@@ -381,13 +431,13 @@ def create_mail_account(request, data: MailAccountSchema, key: str = None):
     salt = bcrypt.gensalt()
     hashed_pw = bcrypt.hashpw(data.password.encode('utf-8'), salt).decode('utf-8')
 
-    domain_obj, _ = MailDomain.objects.get_or_create(name=data.domain)
-    email = f"{data.username}@{data.domain}".lower()
+    domain_obj, _ = MailDomain.objects.get_or_create(name=clean_domain)
+    email = f"{clean_user}@{clean_domain}".lower()
 
     try:
         new_account = MailAccount.objects.create(
             domain=domain_obj,
-            username=data.username,
+            username=clean_user,
             email=email,
             password_hash=hashed_pw
         )
@@ -397,7 +447,7 @@ def create_mail_account(request, data: MailAccountSchema, key: str = None):
             "email": new_account.email,
             "remaining_slots": config.max_accounts - (current_count + 1)
         }
-    except Exception as e:
+    except Exception:
         return {"status": "error", "message": "E-posta adresi kullanımda veya bir hata oluştu."}
 
 
@@ -624,24 +674,100 @@ def list_domains(request, key: str = None):
     }
 
 
+class MailAliasCreateSchema(Schema):
+    source_email: str
+    destination_email: str
+    is_active: bool = True
+
+
+@router.get("/aliases", summary="E-posta Takma Adlarını (Alias) Listele")
+def list_aliases(request, key: str = None):
+    if not check_panel_auth(request, key):
+        return {"status": "error", "message": "Yetkiniz yok. Süper yönetici yetkisi gerekir."}
+    from core.models import MailAlias
+
+    items = [
+        {
+            "id": a.id,
+            "domain": a.domain.name,
+            "source_email": a.source_email,
+            "destination_email": a.destination_email,
+            "is_active": a.is_active,
+            "created_at": a.created_at.isoformat(),
+        }
+        for a in MailAlias.objects.select_related('domain').all()
+    ]
+    return {"status": "success", "aliases": items}
+
+
+@router.post("/aliases", summary="Yeni E-posta Takma Adı (Alias) Oluştur")
+def create_alias(request, data: MailAliasCreateSchema, key: str = None):
+    if not check_panel_auth(request, key):
+        return {"status": "error", "message": "Yetkiniz yok. Süper yönetici yetkisi gerekir."}
+    from core.models import MailAlias
+
+    src = (data.source_email or '').strip().lower()
+    dst = (data.destination_email or '').strip().lower()
+    if '@' not in src or not dst or '@' not in dst:
+        return {"status": "error", "message": "Geçerli kaynak ve hedef e-posta adresi girin."}
+    dom_name = src.rsplit('@', 1)[-1]
+    domain_obj = MailDomain.objects.filter(name=dom_name, is_active=True).first()
+    if not domain_obj:
+        return {"status": "error", "message": f"Domain aktif değil veya bulunamadı: {dom_name}"}
+    alias, created = MailAlias.objects.update_or_create(
+        source_email=src,
+        defaults={"domain": domain_obj, "destination_email": dst, "is_active": data.is_active},
+    )
+    return {
+        "status": "success",
+        "id": alias.id,
+        "created": created,
+        "source_email": alias.source_email,
+        "destination_email": alias.destination_email,
+    }
+
+
+@router.delete("/aliases/{alias_id}", summary="E-posta Takma Adı Sil")
+def delete_alias(request, alias_id: int, key: str = None):
+    if not check_panel_auth(request, key):
+        return {"status": "error", "message": "Yetkiniz yok. Süper yönetici yetkisi gerekir."}
+    from core.models import MailAlias
+
+    deleted, _ = MailAlias.objects.filter(pk=alias_id).delete()
+    return {"status": "success" if deleted else "error", "deleted": bool(deleted)}
+
+
+@router.get("/deliverability/{domain}", summary="Domain Teslim Edilebilirlik (Anti-Spam) Skoru")
+def domain_deliverability(request, domain: str, key: str = None):
+    if not check_auth(request, key):
+        return {"status": "error", "message": "Yetkisiz erişim!"}
+    from webmail.deliverability import assess_domain_deliverability
+
+    return assess_domain_deliverability(domain)
+
+
 @router.post("/verify-domain/{domain}", summary="Domain Doğrulama")
 def verify_domain(request, domain: str, key: str = None):
     if not check_auth(request, key):
         return {"status": "error", "message": "Yetkisiz erişim!"}
 
     try:
-        from datetime import datetime
         domain_obj = MailDomain.objects.get(name=domain)
+        from alerts.tasks import check_domain_dns
 
-        domain_obj.verification_status = 'verified'
-        domain_obj.verified_at = datetime.now()
-        domain_obj.save()
-
+        result = check_domain_dns(domain_obj.name)
+        domain_obj.refresh_from_db()
+        verified = domain_obj.verification_status == 'verified'
         return {
-            "status": "success",
-            "message": "Domain başarıyla doğrulandı",
+            "status": "success" if verified else "warning",
+            "message": (
+                "Domain DNS kayıtları doğrulandı."
+                if verified
+                else "DNS kayıtları henüz doğrulanamadı (MX/SPF/DKIM/DMARC kontrol edin)."
+            ),
             "verification_status": domain_obj.verification_status,
-            "verified_at": domain_obj.verified_at.isoformat()
+            "verified_at": domain_obj.verified_at.isoformat() if domain_obj.verified_at else None,
+            "checks": result,
         }
     except MailDomain.DoesNotExist:
         return {"status": "error", "message": "Domain bulunamadı."}

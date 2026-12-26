@@ -219,6 +219,36 @@ def login_success(request):
         if not account.is_active:
             return JsonResponse({'status': 'error', 'message': 'Account inactive', 'redirect_url': None})
 
+        # 2FA (TOTP) doğrulaması
+        if getattr(account, 'totp_enabled', False) and (account.totp_secret or '').strip():
+            totp_code = str(data.get('totp_code') or '').strip()
+            if not totp_code:
+                return JsonResponse({
+                    'status': 'totp_required',
+                    'requires_totp': True,
+                    'message': '2FA doğrulama kodu gerekli.',
+                    'redirect_url': None,
+                })
+            from jir_core.field_crypto import decrypt_if_needed
+            from jir_core.totp import consume_backup_code, verify_totp
+
+            secret = decrypt_if_needed(account.totp_secret)
+            ok_totp = verify_totp(secret, totp_code)
+            if not ok_totp:
+                ok_backup, remaining = consume_backup_code(account.totp_backup_codes or [], totp_code)
+                if ok_backup:
+                    account.totp_backup_codes = remaining
+                    account.save(update_fields=['totp_backup_codes'])
+                    ok_totp = True
+            if not ok_totp:
+                record_login_failure(request, email)
+                return JsonResponse({
+                    'status': 'error',
+                    'requires_totp': True,
+                    'message': 'Geçersiz 2FA veya kurtarma kodu.',
+                    'redirect_url': None,
+                })
+
         request.session.flush()
 
         permissions = apply_account_session(request, account)
@@ -254,6 +284,18 @@ def login_success(request):
 @require_http_methods(["GET", "POST"])
 def logout_view(request):
     return logout_response(request)
+
+
+def _panel_nav_counts() -> dict:
+    try:
+        from core.models import MailAccount, MailDomain
+        return {
+            'active_domains': MailDomain.objects.filter(is_active=True).count(),
+            'active_accounts': MailAccount.objects.filter(is_active=True).count(),
+            'inactive_accounts': MailAccount.objects.filter(is_active=False).count(),
+        }
+    except Exception:
+        return {'active_domains': 0, 'active_accounts': 0, 'inactive_accounts': 0}
 
 
 def domains_view(request):
@@ -295,6 +337,7 @@ def domains_view(request):
         'dns_provider_choices': dns_provider_choices,
         'mail_hostname': mail_hostname,
         'current_page': 'domains',
+        **_panel_nav_counts(),
     })
 
 
@@ -338,6 +381,7 @@ def accounts_view(request):
         'accounts_bootstrap': accounts,
         'role_choices_json': ROLE_CHOICES_FOR_UI,
         'current_page': 'accounts',
+        **_panel_nav_counts(),
     })
 
 
@@ -359,6 +403,7 @@ def containers_view(request):
     return render(request, 'pages/containers.html', {
         'current_page': 'containers',
         'compose_stack': compose_mode,
+        **_panel_nav_counts(),
     })
 
 
@@ -372,6 +417,7 @@ def backups_view(request):
 
     return render(request, 'pages/backups.html', {
         'current_page': 'backups',
+        **_panel_nav_counts(),
     })
 
 
@@ -385,6 +431,7 @@ def logs_view(request):
 
     return render(request, 'pages/logs.html', {
         'current_page': 'logs',
+        **_panel_nav_counts(),
     })
 
 
@@ -398,6 +445,7 @@ def settings_view(request):
 
     return render(request, 'pages/settings.html', {
         'current_page': 'settings',
+        **_panel_nav_counts(),
     })
 
 
@@ -412,4 +460,5 @@ def repair_view(request):
 
     return render(request, 'pages/repair.html', {
         'current_page': 'repair',
+        **_panel_nav_counts(),
     })

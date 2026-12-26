@@ -256,8 +256,26 @@ def resolve_imap_folder(account, password: str, folder: str) -> str:
     return wanted
 
 
+def _bodystructure_has_attachment(bs) -> bool:
+    """IMAP BODYSTRUCTURE tuple'ı içinde gerçek dosya eki olup olmadığını algıla."""
+    if not bs:
+        return False
+    if isinstance(bs, (list, tuple)):
+        for idx, item in enumerate(bs):
+            if isinstance(item, (bytes, str)):
+                s = item.decode('utf-8', errors='ignore') if isinstance(item, bytes) else item
+                if s.lower() == 'attachment':
+                    return True
+                if s.lower() == 'filename' and idx + 1 < len(bs):
+                    return True
+            elif isinstance(item, (list, tuple)) and _bodystructure_has_attachment(item):
+                return True
+    return False
+
+
 def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, limit: int = 200) -> dict:
     """Folder içindeki son N mesajın metadata'sını DB cache'e alır."""
+    from django.utils import timezone as dj_tz
     from .models import MailFolder, MailMessageCache
 
     with imap_connection(account, password) as client:
@@ -265,21 +283,39 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
         uidvalidity = select_info.get(b'UIDVALIDITY') or 0
         total = select_info.get(b'EXISTS') or 0
 
-        folder_obj, _ = MailFolder.objects.update_or_create(
-            account=account, name=folder_name,
+        folder_obj, created = MailFolder.objects.get_or_create(
+            account=account,
+            name=folder_name,
             defaults={
                 'display_name': folder_name,
                 'uidvalidity': uidvalidity,
                 'total': total,
-                'last_synced': datetime.utcnow(),
+                'last_synced': dj_tz.now(),
             },
         )
+        if not created:
+            folder_obj.uidvalidity = uidvalidity
+            folder_obj.total = total
+            folder_obj.last_synced = dj_tz.now()
+            folder_obj.save(update_fields=['uidvalidity', 'total', 'last_synced'])
 
         uids = client.search(['ALL'])
         if not uids:
-            return {'folder': folder_name, 'fetched': 0}
+            MailMessageCache.objects.filter(folder=folder_obj, is_deleted=False).update(is_deleted=True)
+            folder_obj.unread = 0
+            folder_obj.save(update_fields=['unread'])
+            return {'folder': folder_name, 'fetched': 0, 'unread': 0, 'new_uids': []}
+
+        existing_uids = set(
+            MailMessageCache.objects.filter(folder=folder_obj, is_deleted=False).values_list('uid', flat=True)
+        )
+        live_uid_set = set(uids)
+        removed_uids = existing_uids - live_uid_set
+        if removed_uids:
+            MailMessageCache.objects.filter(folder=folder_obj, uid__in=list(removed_uids)).update(is_deleted=True)
 
         recent_uids = uids[-limit:]
+        new_uids = [u for u in recent_uids if u not in existing_uids]
         fetch_data = client.fetch(
             recent_uids,
             [
@@ -287,7 +323,7 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
                 'FLAGS',
                 'RFC822.SIZE',
                 'BODYSTRUCTURE',
-                'BODY.PEEK[HEADER.FIELDS (FROM SENDER REPLY-TO RETURN-PATH SUBJECT MESSAGE-ID AUTHENTICATION-RESULTS RECEIVED-SPF)]',
+                'BODY.PEEK[HEADER.FIELDS (FROM SENDER REPLY-TO RETURN-PATH SUBJECT MESSAGE-ID CC AUTHENTICATION-RESULTS RECEIVED-SPF)]',
             ],
         )
 
@@ -301,7 +337,6 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
         account_email = account.email
 
         fetched = 0
-        unread_count = 0
         for uid, data in fetch_data.items():
             envelope = data.get(b'ENVELOPE')
             flags = data.get(b'FLAGS', [])
@@ -310,6 +345,20 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
                 continue
 
             meta = _parse_envelope_to_meta(envelope, size, list(flags))
+            meta['has_attachments'] = _bodystructure_has_attachment(data.get(b'BODYSTRUCTURE'))
+            if getattr(envelope, 'message_id', None):
+                mid = envelope.message_id
+                meta['message_id'] = (mid.decode('utf-8', errors='replace') if isinstance(mid, bytes) else str(mid))[:512]
+            if getattr(envelope, 'cc', None):
+                cc_addrs = []
+                for addr in (envelope.cc or []):
+                    mb = (addr.mailbox or b'').decode('utf-8', errors='replace') if isinstance(addr.mailbox, bytes) else str(addr.mailbox or '')
+                    hs = (addr.host or b'').decode('utf-8', errors='replace') if isinstance(addr.host, bytes) else str(addr.host or '')
+                    if mb and hs:
+                        cc_addrs.append(f'{mb}@{hs}')
+                if cc_addrs:
+                    meta['cc_addr'] = ', '.join(cc_addrs)
+
             header_raw = None
             for key, val in data.items():
                 if isinstance(key, bytes) and b'HEADER.FIELDS' in key:
@@ -339,9 +388,6 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
 
             meta['is_deleted'] = False
 
-            if not meta['is_seen']:
-                unread_count += 1
-
             try:
                 MailMessageCache.objects.update_or_create(
                     folder=folder_obj, uid=uid,
@@ -358,10 +404,67 @@ def sync_folder_metadata(account, password: str, folder_name: str = 'INBOX', *, 
                     raise
             fetched += 1
 
+        try:
+            unread_count = len(client.search(['UNSEEN']))
+        except Exception:
+            unread_count = MailMessageCache.objects.filter(folder=folder_obj, is_deleted=False, is_seen=False).count()
+
         folder_obj.unread = unread_count
         folder_obj.save(update_fields=['unread'])
 
-    return {'folder': folder_name, 'fetched': fetched, 'unread': unread_count}
+    return {'folder': folder_name, 'fetched': fetched, 'unread': unread_count, 'new_uids': new_uids}
+
+
+def bulk_set_flags(account, password: str, folder_name: str, uids: list[int], flag: str, *, add: bool = True) -> int:
+    """Tek IMAP bağlantısında çoklu UID için bayrak güncelle."""
+    clean = [int(u) for u in uids if int(u) > 0]
+    if not clean:
+        return 0
+    with imap_connection(account, password) as client:
+        client.select_folder(folder_name)
+        if add:
+            client.add_flags(clean, [flag])
+        else:
+            client.remove_flags(clean, [flag])
+    return len(clean)
+
+
+def bulk_move_messages(account, password: str, src_folder: str, uids: list[int], dst_folder: str) -> int:
+    """Tek IMAP bağlantısında çoklu UID taşı (mesaj başına bağlantı açmaz)."""
+    clean = [int(u) for u in uids if int(u) > 0]
+    if not clean or src_folder == dst_folder:
+        return 0
+    with imap_connection(account, password) as client:
+        client.select_folder(src_folder)
+        try:
+            client.move(clean, dst_folder)
+        except Exception:
+            client.copy(clean, dst_folder)
+            client.delete_messages(clean)
+            client.expunge()
+    return len(clean)
+
+
+def bulk_delete_messages(account, password: str, folder_name: str, uids: list[int]) -> int:
+    """Tek IMAP bağlantısında çoklu UID'yi Trash'e taşı veya Trash içindeyse kalıcı sil."""
+    clean = [int(u) for u in uids if int(u) > 0]
+    if not clean:
+        return 0
+    is_trash = folder_name.lower() in ('trash', 'deleted', 'deleted items', 'inbox.trash')
+    if is_trash:
+        with imap_connection(account, password) as client:
+            client.select_folder(folder_name)
+            client.delete_messages(clean)
+            client.expunge()
+        return len(clean)
+    trash_folder = resolve_imap_folder(account, password, 'Trash')
+    if trash_folder.lower() == folder_name.lower():
+        with imap_connection(account, password) as client:
+            client.select_folder(folder_name)
+            client.delete_messages(clean)
+            client.expunge()
+        return len(clean)
+    return bulk_move_messages(account, password, folder_name, clean, trash_folder)
 
 
 def sync_standard_folders(account, password: str, *, limit: int = 200) -> dict:

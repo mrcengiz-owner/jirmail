@@ -45,6 +45,13 @@ services:
       SMTP_RELAY_PORT: ${SMTP_RELAY_PORT:-587}
       SMTP_RELAY_USER: ${SMTP_RELAY_USER:-}
       SMTP_RELAY_PASSWORD: ${SMTP_RELAY_PASSWORD:-}
+      DOCKER_HOST: ${DOCKER_HOST:-tcp://docker-proxy:2375}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-auto}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY:-}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY:-}
+      BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-14}
       PYTHONUNBUFFERED: "1"
       DEBUG: "False"
     # NOT: /app/config bir Docker volume'üne mount EDİLMEZ — Django'nun config klasörünü
@@ -52,7 +59,7 @@ services:
     volumes:
       - jir_mail_tls:/etc/jir-mail/tls
       - mail_data:/var/mail
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - media_data:/app/media
     expose:
       - "8000"
     labels:
@@ -63,6 +70,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      docker-proxy:
+        condition: service_started
       postfix:
         condition: service_started
       dovecot:
@@ -74,7 +83,7 @@ services:
           - django
           - jir_django
     healthcheck:
-      test: ["CMD", "python", "manage.py", "verify_and_heal_mail_stack", "--healthcheck", "--quiet"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/management/health >/dev/null && python manage.py verify_and_heal_mail_stack --healthcheck --quiet --fail-on-error"]
       interval: 60s
       timeout: 30s
       retries: 5
@@ -86,18 +95,40 @@ services:
       dockerfile: Dockerfile
     container_name: jir_celery
     restart: unless-stopped
+    # Dockerfile ENTRYPOINT'ini (docker-entrypoint.sh) ez — migrate/collectstatic/stack restart yalnızca django'da çalışır.
+    entrypoint: []
     command: ["celery", "-A", "config", "worker", "--loglevel=info", "--concurrency=2"]
     environment:
       JIR_COMPOSE_STACK: "1"
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY zorunlu}
+      JIR_LOCAL_KEY: ${JIR_LOCAL_KEY:?JIR_LOCAL_KEY zorunlu}
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jir_mail_prod}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
+      SMTP_HOST: postfix
+      SMTP_PORT: "587"
+      IMAP_HOST: dovecot
+      IMAP_PORT: "993"
+      MAIL_TLS_MODE: e2e
+      MAIL_TLS_CA_FILE: /etc/jir-mail/tls/ca.crt
       SMTP_RELAYHOST: ${SMTP_RELAYHOST:-}
       SMTP_RELAY_HOST: ${SMTP_RELAY_HOST:-}
       SMTP_RELAY_PORT: ${SMTP_RELAY_PORT:-587}
       SMTP_RELAY_USER: ${SMTP_RELAY_USER:-}
       SMTP_RELAY_PASSWORD: ${SMTP_RELAY_PASSWORD:-}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-auto}
+      BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY:-}
+      BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY:-}
+      BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-14}
+      BACKUP_AUTO_DAILY: ${BACKUP_AUTO_DAILY:-0}
+      PYTHONUNBUFFERED: "1"
+      DEBUG: "False"
+    volumes:
+      - jir_mail_tls:/etc/jir-mail/tls:ro
+      - mail_data:/var/mail
+      - media_data:/app/media
     # Docker sock Celery'de yok — yalnızca django (panel/repair) kullanır.
     depends_on:
       postgres:
@@ -113,6 +144,7 @@ services:
       dockerfile: Dockerfile
     container_name: jir_celery_beat
     restart: unless-stopped
+    entrypoint: []
     command: ["celery", "-A", "config", "beat", "--loglevel=info"]
     environment:
       JIR_COMPOSE_STACK: "1"
@@ -120,9 +152,34 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jir_mail_prod}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
+      PYTHONUNBUFFERED: "1"
+      DEBUG: "False"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - jir_network
+
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: jir_docker_proxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      POST: "1"
+      EXEC: "1"
+      INFO: "1"
+      NETWORKS: "1"
+      VOLUMES: "1"
+      IMAGES: "0"
+      BUILD: "0"
+      AUTH: "0"
+      SECRETS: "0"
+      SWARM: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - jir_network
 
@@ -250,6 +307,8 @@ volumes:
     name: jir_postfix_data
   mail_data:
     name: jir_mail_data
+  media_data:
+    name: jir_media_data
   jir_mail_tls:
     name: jir_mail_tls
   # config_data volume kaldırıldı — Django config klasörünü (settings.py/urls.py) override

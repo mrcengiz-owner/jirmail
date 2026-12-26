@@ -31,14 +31,23 @@ def _is_allowed(relative_path: str) -> bool:
 
 
 def _resolve_asset(relative_path: str) -> Path | None:
-    relative_path = relative_path.lstrip('/').replace('\\', '/')
-    if not _is_allowed(relative_path):
+    relative_path = (relative_path or '').lstrip('/').replace('\\', '/')
+    parts = [p for p in relative_path.split('/') if p]
+    if not parts or any(p in ('.', '..') for p in parts):
         return None
-    static_root = Path(settings.STATIC_ROOT)
-    static_src = Path(settings.BASE_DIR) / 'static'
-    for path in (static_root / relative_path, static_src / relative_path):
-        if path.is_file():
-            return path
+    normalized = '/'.join(parts)
+    if not _is_allowed(normalized):
+        return None
+    static_root = Path(settings.STATIC_ROOT).resolve()
+    static_src = (Path(settings.BASE_DIR) / 'static').resolve()
+    for base in (static_root, static_src):
+        candidate = (base / normalized).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
     return None
 
 

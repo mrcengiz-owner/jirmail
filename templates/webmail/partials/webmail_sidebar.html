@@ -97,17 +97,19 @@
     <p class="wm-sb-section__title wm-sb-section__title--folders">Klasörlerim</p>
     <nav class="wm-sb-list wm-sb-list--folders" aria-label="Özel klasörler">
       <template x-for="cf in customFolders" :key="'cf-' + cf.name">
-        <button type="button"
-                class="wm-sb-row"
-                :class="activeCustomFolder === cf.name && 'is-active'"
-                @click="setCustomFolder(cf.name)"
-                :title="cf.display_name || cf.name">
-          <span class="material-symbols-outlined wm-sb-row__icon wm-material-icon">folder</span>
-          <span class="wm-sb-row__label" x-text="cf.display_name || cf.name"></span>
-          <span x-show="cf.unread > 0" class="wm-sb-row__badge" x-text="cf.unread"></span>
+        <div class="wm-sb-row-wrap">
+          <button type="button"
+                  class="wm-sb-row"
+                  :class="activeCustomFolder === cf.name && 'is-active'"
+                  @click="setCustomFolder(cf.name)"
+                  :title="cf.display_name || cf.name">
+            <span class="material-symbols-outlined wm-sb-row__icon wm-material-icon">folder</span>
+            <span class="wm-sb-row__label" x-text="cf.display_name || cf.name"></span>
+            <span x-show="cf.unread > 0" class="wm-sb-row__badge" x-text="cf.unread"></span>
+          </button>
           <button type="button" class="wm-sb-folder-del" title="Sil"
                   @click.stop="deleteCustomFolder(cf.name, $event)">×</button>
-        </button>
+        </div>
       </template>
       <div class="wm-sb-folder-create" x-show="showNewFolderInput && !$store.wmPortal.sidebarCollapsed" x-cloak>
         <input type="text" x-model="newFolderName" placeholder="Klasör adı"

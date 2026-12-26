@@ -45,9 +45,12 @@ def _relay_spf_includes() -> list[str]:
     return out
 
 
-def build_spf_record(mail_host: str) -> str:
-    """SPF TXT — relay varsa include ekler."""
+def build_spf_record(mail_host: str, server_ip: str = '') -> str:
+    """SPF TXT — sunucu IPv4 (varsa) ve relay include ekler."""
     parts = ['v=spf1', 'mx', f'a:{mail_host}']
+    ip = (server_ip or '').strip()
+    if ip and ':' not in ip:
+        parts.append(f'ip4:{ip}')
     parts.extend(_relay_spf_includes())
     parts.append('-all')
     return ' '.join(parts)

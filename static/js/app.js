@@ -181,7 +181,7 @@
                 var id = Date.now() + Math.random();
                 var visible = this.notifications.filter(function(n) { return n.visible; }).length;
 
-                if (!visible && this.notifications.length >= this.maxVisible) {
+                if (visible >= this.maxVisible) {
                     var oldest = this.notifications.find(function(n) { return n.visible; });
                     if (oldest) oldest.visible = false;
                 }
@@ -552,6 +552,37 @@
                         window.showToast('Bağlantı hatası.', 'error');
                     })
                     .finally(function() { self.creating = false; });
+                },
+
+                formatDate: function(iso) {
+                    if (!iso) return '—';
+                    try { return new Date(iso).toLocaleString('tr-TR'); } catch (e) { return iso; }
+                },
+
+                downloadBackup: function(backup) {
+                    if (!backup || !backup.id) return;
+                    window.location.href = '/api/backup/download/' + encodeURIComponent(backup.id);
+                },
+
+                deleteBackup: function(backup) {
+                    var self = this;
+                    if (!backup || !backup.id) return;
+                    if (!window.confirm('"' + (backup.name || backup.id) + '" yedeğini silmek istediğinize emin misiniz?')) return;
+                    fetch('/api/backup/delete-backup/' + encodeURIComponent(backup.id), {
+                        method: 'DELETE',
+                        credentials: 'same-origin',
+                        headers: { 'X-CSRFToken': window.getCsrfToken() }
+                    })
+                    .then(function(res) { return res.json(); })
+                    .then(function(data) {
+                        if (data && data.status === 'success') {
+                            window.showToast('Yedek silindi.', 'success');
+                            self.fetchBackups();
+                        } else {
+                            window.showToast((data && data.message) || 'Yedek silinemedi.', 'error');
+                        }
+                    })
+                    .catch(function() { window.showToast('Bağlantı hatası.', 'error'); });
                 }
             };
         });
@@ -573,6 +604,8 @@
             return {
                                 domains: parseJsonScript('domains-bootstrap', []),
                 dnsProviderChoices: parseJsonScript('dns-provider-choices', []),
+                deliverabilityReport: null,
+                deliverabilityLoading: false,
                 mailHostname: typeof window.MAIL_SERVER_HOSTNAME === 'string' ? window.MAIL_SERVER_HOSTNAME : '',
                 showAddModal: false,
                 showEditModal: false,
@@ -904,6 +937,27 @@
                     this.showDnsModal = false;
                 },
 
+                checkDeliverability: function(domainName) {
+                    var self = this;
+                    self.deliverabilityLoading = true;
+                    window.showToast(domainName + ' için SPF/DKIM/DMARC/PTR/DNSBL taranıyor…', 'info');
+                    fetch(self.apiUrl('/deliverability/' + encodeURIComponent(domainName)), { credentials: 'same-origin' })
+                        .then(function(r) { return r.json(); })
+                        .then(function(data) {
+                            if (data && data.success) {
+                                self.deliverabilityReport = data;
+                                window.showToast(
+                                    domainName + ' teslim skoru: ' + data.score + '/100 (' + data.grade + ')',
+                                    data.inbox_ready ? 'success' : 'warning'
+                                );
+                            } else {
+                                window.showToast((data && data.message) || 'Skor hesaplanamadı.', 'error');
+                            }
+                        })
+                        .catch(function() { window.showToast('Bağlantı hatası', 'error'); })
+                        .finally(function() { self.deliverabilityLoading = false; });
+                },
+
                 regenerateDns: function() {
                     if (!confirm('DKIM anahtarları yenilenecek. DNS sağlayıcınızdaki TXT kaydını güncellemeniz gerekir. Devam edilsin mi?')) return;
                     var self = this;
@@ -1109,9 +1163,10 @@
                 },
 
                 get filteredLogs() {
-                    if (!this.filter) return this.logs;
+                    var activeFilter = this.filter;
+                    if (!activeFilter) return this.logs;
                     return this.logs.filter(function(log) {
-                        return log.type === this.filter;
+                        return log.type === activeFilter;
                     });
                 },
 
@@ -1582,15 +1637,11 @@
                 },
                 detectIPAndCheck: function() {
                     var self = this;
-                    fetch('https://api.ipify.org?format=json')
+                    fetch('/api/monitoring/dnsbl/server', { credentials: 'same-origin' })
                         .then(function(r) { return r.json(); })
                         .then(function(d) {
-                            self.ip = d.ip;
-                            return fetch('/api/monitoring/dnsbl/' + d.ip);
-                        })
-                        .then(function(r) { return r.json(); })
-                        .then(function(d) {
-                            if (!d.success) { self.status = 'unknown'; return; }
+                            if (!d || !d.success) { self.status = 'unknown'; return; }
+                            self.ip = d.ip || '';
                             self.results = d.results || [];
                             self.listedCount = d.listed_count || 0;
                             self.status = d.clean ? 'clean' : 'listed';

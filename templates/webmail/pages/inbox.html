@@ -3,8 +3,9 @@
 
 {% block title %}Webmail — Jîr-Mail{% endblock %}
 
+{% block shell_extra_classes %}, aiEnabled && aiPanelOpen && 'wm-ai-docked'{% endblock %}
+
 {% block shell_extra_attrs %}
-  :class="aiEnabled && aiPanelOpen && 'wm-ai-docked'"
   x-data="mailApp()"
   x-init="init()"
   data-user-email="{{ email|default:''|escape }}"
@@ -105,6 +106,7 @@
             <div class="wm-mail-row__subject" x-text="mail.subject"></div>
             <div class="wm-mail-row__preview" x-text="mail.preview || (mail.ai_meta && mail.ai_meta.summary) || ''"></div>
             <div class="wm-mail-row__tags">
+              <span class="wm-ai-badge wm-ai-badge--urgent" x-show="mail.threat && (mail.threat.level === 'critical' || mail.threat.level === 'high')" x-text="'Tehdit ' + (mail.threat ? mail.threat.score : 0)"></span>
               <span class="wm-ai-badge wm-ai-badge--urgent" x-show="mail.ai_meta && mail.ai_meta.priority === 'urgent'" x-text="aiPriorityLabel(mail)"></span>
               <span class="wm-ai-badge wm-ai-badge--high" x-show="mail.ai_meta && mail.ai_meta.priority === 'high'" x-text="aiPriorityLabel(mail)"></span>
               <span class="wm-ai-badge wm-ai-badge--cat" x-show="mail.ai_meta && mail.ai_meta.category" x-text="aiCategoryLabel(mail)"></span>
@@ -162,6 +164,9 @@
               </template>
             </div>
           </div>
+          <button type="button" class="wm-read-toolbar__btn" title="Takvim (.ics) indir" @click="downloadIcs(selectedMail)">
+            <span class="material-symbols-outlined">event</span>
+          </button>
           <button type="button" class="wm-read-toolbar__btn" x-show="aiEnabled" title="AI analiz" @click="analyzeSelectedMail()">
             <span class="material-symbols-outlined">smart_toy</span>
           </button>
@@ -218,6 +223,18 @@
                 <p x-show="aiReplyLoading" class="text-xs mt-2 opacity-60">Yanıt yazılıyor…</p>
               </div>
 
+              <div x-show="selectedMail.threat && selectedMail.threat.score >= 45" class="wm-read-card wm-bounce-banner">
+                <p class="text-sm font-semibold mb-1 flex items-center gap-2" style="color:var(--wm-danger);">
+                  <span class="material-symbols-outlined text-[18px]">gpp_maybe</span>
+                  <span>Güvenlik / Dolandırıcılık Uyarısı (Skor: <span x-text="selectedMail.threat ? selectedMail.threat.score : 0"></span>/100)</span>
+                </p>
+                <ul class="text-xs list-disc pl-4 space-y-0.5 mb-0">
+                  <template x-for="(reason, ri) in (selectedMail.threat && selectedMail.threat.reasons || [])" :key="ri">
+                    <li x-text="reason"></li>
+                  </template>
+                </ul>
+              </div>
+
               <div x-show="isBounceMail(selectedMail)" class="wm-read-card wm-bounce-banner">
                 <p class="text-sm font-semibold mb-2 flex items-center gap-2" style="color:var(--wm-danger);">
                   <span class="material-symbols-outlined text-[20px]">error</span>
@@ -226,10 +243,16 @@
                 <template x-if="selectedMail.bounceReport && selectedMail.bounceReport.recipient">
                   <p class="text-sm mb-1"><strong>Alıcı:</strong> <span x-text="selectedMail.bounceReport.recipient"></span></p>
                 </template>
-                <p class="text-sm mb-0">
+                <p class="text-sm mb-1">
                   <strong>Sebep:</strong>
                   <span x-text="(selectedMail.bounceReport && selectedMail.bounceReport.reason) || selectedMail.bounceSummary || 'Ayrıntı çıkarılamadı.'"></span>
                 </p>
+                <template x-if="selectedMail.bounceReport && selectedMail.bounceReport.suggested_fix">
+                  <p class="text-xs mb-2 opacity-80"><strong>Önerilen çözüm:</strong> <span x-text="selectedMail.bounceReport.suggested_fix"></span></p>
+                </template>
+                <button type="button" class="wm-inbox-btn text-xs" x-show="aiEnabled" @click="analyzeSelectedMail()">
+                  AI ile açıkla
+                </button>
               </div>
 
               <section class="wm-read-attachments" x-show="selectedMail.attachments && selectedMail.attachments.length">
@@ -316,7 +339,7 @@
 
     <div class="wm-ai-panel__tabs">
       <button type="button" :class="aiPanelTab === 'chat' && 'is-active'" @click="aiPanelTab = 'chat'">Sohbet</button>
-      <button type="button" :class="aiPanelTab === 'agent' && 'is-active'" @click="aiPanelTab = 'agent'; loadAgentProfile(); loadAiRules(); loadVipSenders();">Ajan</button>
+      <button type="button" :class="aiPanelTab === 'agent' && 'is-active'" @click="aiPanelTab = 'agent'; loadAgentProfile(); loadAiRules(); loadVipSenders(); loadRuleSuggestions(); loadAiAudit(); loadFollowups();">Ajan</button>
       <button type="button" :class="aiPanelTab === 'approval' && 'is-active'" @click="aiPanelTab = 'approval'; loadPendingApprovals();">
         Onay
         <span x-show="agentStats && agentStats.pending_approvals" class="wm-ai-tab-badge" x-text="agentStats.pending_approvals"></span>
@@ -366,6 +389,17 @@
     </div>
 
     <div x-show="aiPanelTab === 'agent'" class="wm-ai-panel__tab-body wm-ai-agent-settings" x-cloak>
+      <div class="px-3 pt-3" x-show="agentStats">
+        <div class="wm-ai-card" style="padding:10px 12px;margin-bottom:8px;">
+          <p class="text-xs font-semibold mb-1" style="color:var(--wm-muted);">Son 24 saat &amp; 30g API</p>
+          <div class="grid grid-cols-2 gap-1 text-xs">
+            <span>Triage (24s): <strong x-text="(agentStats && agentStats.triaged_24h) || 0"></strong></span>
+            <span>Acil (24s): <strong x-text="(agentStats && agentStats.urgent_24h) || 0"></strong></span>
+            <span>Aksiyon (24s): <strong x-text="(agentStats && agentStats.audit_24h) || 0"></strong></span>
+            <span>Maliyet (30g): <strong x-text="'$' + Number((agentStats && agentStats.cost_30d_usd) || 0).toFixed(4)"></strong></span>
+          </div>
+        </div>
+      </div>
       <template x-if="agentProfile">
         <div class="wm-ai-agent-form">
           <label class="wm-ai-field">
@@ -378,7 +412,27 @@
           </label>
           <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.auto_triage" @change="saveAgentProfile()"> Otomatik sınıflandırma</label>
           <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.auto_organize" @change="saveAgentProfile()"> Otomatik organize</label>
-          <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.digest_enabled" @change="saveAgentProfile()"> Günlük özet</label>
+          <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.digest_enabled" @change="saveAgentProfile()"> Zamanlanmış özet</label>
+          <div class="grid grid-cols-2 gap-2 mt-1" x-show="agentProfile.digest_enabled">
+            <label class="wm-ai-field">
+              <span>Sıklık</span>
+              <select x-model="agentProfile.digest_frequency" @change="saveAgentProfile()">
+                <option value="daily">Günlük</option>
+                <option value="weekly">Haftalık</option>
+              </select>
+            </label>
+            <label class="wm-ai-field">
+              <span>Saat (UTC)</span>
+              <input type="number" min="0" max="23" x-model.number="agentProfile.digest_hour" @change="saveAgentProfile()">
+            </label>
+          </div>
+          <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.notify_sound" @change="saveAgentProfile()"> Sesli uyarı</label>
+          <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.notify_browser" @change="toggleBrowserNotifications()"> Tarayıcı bildirimi</label>
+          <label class="wm-ai-check"><input type="checkbox" x-model="agentProfile.notify_urgent_only" @change="saveAgentProfile()"> Yalnızca acil/onay</label>
+          <label class="wm-ai-field mt-1">
+            <span>Aylık AI Bütçe Limiti (USD, 0 = sınırsız)</span>
+            <input type="number" min="0" step="0.5" x-model.number="agentProfile.monthly_budget_usd" @change="saveAgentProfile()">
+          </label>
           <div class="flex flex-wrap gap-2 mt-3">
             <button type="button" class="wm-inbox-btn" @click="triageInboxNow()">Sınıflandır</button>
             <button type="button" class="wm-inbox-btn" @click="organizeInboxNow()">Organize et</button>
@@ -389,6 +443,24 @@
           </p>
         </div>
       </template>
+      <div class="px-3 pb-2" x-show="aiRuleSuggestions.length">
+        <p class="text-xs font-semibold mb-1" style="color:var(--wm-muted);">Kural önerileri</p>
+        <template x-for="(sg, si) in aiRuleSuggestions" :key="'sg-' + si">
+          <div class="wm-ai-card" style="padding:8px 10px;margin-bottom:6px;">
+            <p class="text-xs mb-1" x-text="sg.reason"></p>
+            <button type="button" class="wm-inbox-btn text-xs" @click="acceptRuleSuggestion(sg)">Kural olarak ekle</button>
+          </div>
+        </template>
+      </div>
+      <div class="px-3 pb-2" x-show="aiAuditLogs.length">
+        <p class="text-xs font-semibold mb-1" style="color:var(--wm-muted);">Son AI aksiyonları (Audit)</p>
+        <template x-for="al in aiAuditLogs.slice(0, 6)" :key="'al-' + al.id">
+          <div class="text-xs py-1 flex justify-between gap-2 opacity-80">
+            <span class="truncate" x-text="al.action_type + (al.subject ? ' · ' + al.subject : '')"></span>
+            <span class="shrink-0 opacity-60" x-text="al.status"></span>
+          </div>
+        </template>
+      </div>
       <div class="wm-ai-needs-reply" x-show="needsReplyList.length">
         <p class="text-xs font-semibold mb-2 px-3 pt-2" style="color:var(--wm-muted);">Yanıt bekleyenler</p>
         <template x-for="item in needsReplyList" :key="'nr-' + item.uid">
@@ -399,12 +471,39 @@
           </button>
         </template>
       </div>
-      <div class="wm-ai-rules" x-show="aiRules.length">
-        <p class="text-xs font-semibold mb-2 px-3" style="color:var(--wm-muted);">Posta kuralları</p>
+      <div class="wm-ai-rules px-3 pb-2">
+        <p class="text-xs font-semibold mb-2" style="color:var(--wm-muted);">Posta kuralları</p>
         <template x-for="rule in aiRules" :key="'rule-' + rule.id">
-          <div class="wm-ai-task-row px-3">
-            <span x-text="rule.name"></span>
-            <span class="opacity-60" x-text="' → ' + rule.action_type"></span>
+          <div class="wm-ai-task-row flex items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 min-w-0 cursor-pointer">
+              <input type="checkbox" :checked="rule.enabled" @change="toggleAiRule(rule)">
+              <span class="truncate" x-text="rule.name + ' → ' + rule.action_type"></span>
+            </label>
+            <button type="button" class="opacity-50 hover:opacity-100 shrink-0" title="Sil" @click="deleteAiRule(rule.id)">×</button>
+          </div>
+        </template>
+        <div class="grid gap-1.5 mt-2">
+          <input type="text" x-model="newRule.name" placeholder="Kural adı" class="wm-ai-panel__input text-xs py-1">
+          <input type="text" x-model="newRule.match_from" placeholder="Gönderen (@domain veya adres)" class="wm-ai-panel__input text-xs py-1">
+          <div class="flex gap-1.5">
+            <select x-model="newRule.action_type" class="wm-ai-panel__input text-xs py-1 flex-1">
+              <option value="archive">Arşivle</option>
+              <option value="mark_read">Okundu</option>
+              <option value="star">Yıldızla</option>
+              <option value="spam">Spam</option>
+              <option value="move_folder">Klasöre taşı</option>
+            </select>
+            <button type="button" class="wm-inbox-btn text-xs" @click="createAiRule()">Ekle</button>
+          </div>
+          <input x-show="newRule.action_type === 'move_folder'" type="text" x-model="newRule.action_target" placeholder="Hedef klasör" class="wm-ai-panel__input text-xs py-1">
+        </div>
+      </div>
+      <div class="px-3 pb-2" x-show="followupList.length">
+        <p class="text-xs font-semibold mb-1" style="color:var(--wm-muted);">Takip bekleyenler (48s+)</p>
+        <template x-for="fu in followupList.slice(0, 5)" :key="'fu-' + fu.id">
+          <div class="text-xs py-1 flex justify-between gap-2">
+            <span class="truncate" x-text="fu.subject + ' → ' + fu.to"></span>
+            <span class="shrink-0 opacity-60" x-text="fu.hours_waiting + 's'"></span>
           </div>
         </template>
       </div>
@@ -454,7 +553,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script src="{% url 'webmail:asset' asset_path='js/webmail/mail-app.js' %}?v=20260830g"></script>
+<script src="{% url 'webmail:asset' asset_path='js/webmail/mail-app.js' %}?v=20261226a"></script>
 {% endblock %}
 
 {% block shell_overlay %}
@@ -483,12 +582,17 @@
       <div class="px-4 py-2 border-b grid gap-2" style="border-color:var(--wm-border);">
         <div class="flex items-center gap-3">
           <label class="text-xs font-semibold w-12 shrink-0" style="color:var(--wm-muted);">Kime</label>
-          <input type="email" x-model="composeTo" class="flex-1 bg-transparent border-none outline-none text-sm py-2" placeholder="ornek@domain.com">
+          <input type="email" list="wm-contacts-list" x-model="composeTo" @focus="loadContacts()" class="flex-1 bg-transparent border-none outline-none text-sm py-2" placeholder="ornek@domain.com">
         </div>
         <div class="flex items-center gap-3">
           <label class="text-xs font-semibold w-12 shrink-0" style="color:var(--wm-muted);">Cc</label>
-          <input type="email" x-model="composeCc" class="flex-1 bg-transparent border-none outline-none text-sm py-2" placeholder="İsteğe bağlı">
+          <input type="email" list="wm-contacts-list" x-model="composeCc" @focus="loadContacts()" class="flex-1 bg-transparent border-none outline-none text-sm py-2" placeholder="İsteğe bağlı">
         </div>
+        <datalist id="wm-contacts-list">
+          <template x-for="ct in contacts" :key="ct.email">
+            <option :value="ct.email" x-text="ct.name ? (ct.name + ' <' + ct.email + '>') : ct.email"></option>
+          </template>
+        </datalist>
         <div class="flex items-center gap-3 pt-2 border-t" style="border-color:var(--wm-border);">
           <label class="text-xs font-semibold w-12 shrink-0" style="color:var(--wm-muted);">Konu</label>
           <input type="text" x-model="composeSubject" class="flex-1 bg-transparent border-none outline-none text-sm py-2 font-medium">

@@ -10,9 +10,17 @@ from django.conf import settings
 from django.http import StreamingHttpResponse
 
 
+_REDIS_CLIENT = None
+
+
 def _redis():
-    return redis.Redis.from_url(getattr(settings, 'CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0'),
-                                decode_responses=True)
+    global _REDIS_CLIENT
+    if _REDIS_CLIENT is None:
+        _REDIS_CLIENT = redis.Redis.from_url(
+            getattr(settings, 'CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0'),
+            decode_responses=True,
+        )
+    return _REDIS_CLIENT
 
 
 def _channel(account_id: int) -> str:
@@ -73,6 +81,7 @@ def publish_approval_update(account_id: int, event: str, payload: dict | None = 
 
 def webmail_event_stream(account_id: int) -> Iterator[bytes]:
     yield b': open\n\n'
+    pubsub = None
     try:
         pubsub = _redis().pubsub(ignore_subscribe_messages=True)
         pubsub.subscribe(_channel(account_id))
@@ -80,9 +89,11 @@ def webmail_event_stream(account_id: int) -> Iterator[bytes]:
         yield f'event: error\ndata: {json.dumps({"message": str(exc)})}\n\n'.encode('utf-8')
         return
 
-    last = time.time()
+    started = time.time()
+    max_duration = 1800  # 30 dk sonra istemci EventSource otomatik yeniden bağlanır (worker sızıntısı önleme)
+    last = started
     try:
-        while True:
+        while (time.time() - started) < max_duration:
             msg = pubsub.get_message(timeout=1.0)
             if msg and msg.get('type') == 'message':
                 yield f'data: {msg["data"]}\n\n'.encode('utf-8')
@@ -90,10 +101,11 @@ def webmail_event_stream(account_id: int) -> Iterator[bytes]:
                 yield b': heartbeat\n\n'
                 last = time.time()
     finally:
-        try:
-            pubsub.close()
-        except Exception:
-            pass
+        if pubsub is not None:
+            try:
+                pubsub.close()
+            except Exception:
+                pass
 
 
 def webmail_sse_response(account_id: int) -> StreamingHttpResponse:
