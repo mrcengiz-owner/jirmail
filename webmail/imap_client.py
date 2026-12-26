@@ -235,8 +235,48 @@ def list_imap_folder_names(account, password: str) -> list[str]:
         return [entry[2] for entry in client.list_folders()]
 
 
-def resolve_imap_folder(account, password: str, folder: str) -> str:
-    """Webmail klasör adını sunucudaki gerçek IMAP klasörüne eşle."""
+def _folder_tail_key(folder: str) -> str:
+    """'INBOX.Junk' / 'INBOX/Junk' / '.Junk' -> 'junk'."""
+    raw = (folder or '').strip().lower()
+    if not raw:
+        return 'inbox'
+    # Son ayırıcıdan sonrasını al (/ veya .)
+    tail = raw.split('/')[-1]
+    if '.' in tail:
+        tail = tail.split('.')[-1]
+    return tail.strip() or 'inbox'
+
+
+def _detect_folder_prefix_and_sep(available: list[str]) -> tuple[str, str]:
+    """Dovecot namespace öneki ve ayırıcısını algıla (örn. 'INBOX.' + '.' veya '' + '/')."""
+    for name in available:
+        if name.startswith('INBOX.'):
+            return 'INBOX.', '.'
+        if name.startswith('INBOX/'):
+            return 'INBOX/', '/'
+    return '', '.'
+
+
+def _ensure_folder_exists(client, folder_name: str) -> None:
+    """Hedef IMAP klasörü yoksa oluştur ve abone ol (TRYCREATE hatasını önler)."""
+    if not folder_name or folder_name.upper() == 'INBOX':
+        return
+    try:
+        if not client.folder_exists(folder_name):
+            client.create_folder(folder_name)
+            try:
+                client.subscribe_folder(folder_name)
+            except Exception:
+                pass
+    except Exception:
+        try:
+            client.create_folder(folder_name)
+        except Exception:
+            pass
+
+
+def resolve_imap_folder(account, password: str, folder: str, *, create_if_missing: bool = False) -> str:
+    """Webmail klasör adını sunucudaki gerçek IMAP klasörüne eşle (isteğe bağlı oluştur)."""
     wanted = (folder or 'INBOX').strip()
     try:
         available = list_imap_folder_names(account, password)
@@ -246,14 +286,35 @@ def resolve_imap_folder(account, password: str, folder: str) -> str:
     if wanted in available:
         return wanted
 
-    key = wanted.lower().split('/')[-1].replace('.', '')
+    for name in available:
+        if name.lower() == wanted.lower():
+            return name
+
+    key = _folder_tail_key(wanted)
     for candidate in FOLDER_ALIASES.get(key, [wanted]):
         if candidate in available:
             return candidate
+        cand_low = candidate.lower()
         for name in available:
-            if name.lower() == candidate.lower() or name.lower().endswith('/' + candidate.lower()):
+            nl = name.lower()
+            if nl == cand_low or nl.endswith('/' + cand_low) or nl.endswith('.' + cand_low):
                 return name
-    return wanted
+
+    # Klasör sunucuda henüz yoksa namespace formatına uygun ad oluştur
+    prefix, _sep = _detect_folder_prefix_and_sep(available)
+    canonical = FOLDER_ALIASES.get(key, [wanted])[0]
+    if prefix and not canonical.upper().startswith('INBOX') and canonical.upper() != 'INBOX':
+        target = prefix + canonical.lstrip('./')
+    else:
+        target = canonical
+
+    if create_if_missing and target.upper() != 'INBOX':
+        try:
+            with imap_connection(account, password) as client:
+                _ensure_folder_exists(client, target)
+        except Exception:
+            pass
+    return target
 
 
 def _bodystructure_has_attachment(bs) -> bool:
@@ -430,11 +491,12 @@ def bulk_set_flags(account, password: str, folder_name: str, uids: list[int], fl
 
 
 def bulk_move_messages(account, password: str, src_folder: str, uids: list[int], dst_folder: str) -> int:
-    """Tek IMAP bağlantısında çoklu UID taşı (mesaj başına bağlantı açmaz)."""
+    """Tek IMAP bağlantısında çoklu UID taşı (hedef klasör yoksa oluşturur, move fallback'li)."""
     clean = [int(u) for u in uids if int(u) > 0]
-    if not clean or src_folder == dst_folder:
+    if not clean or src_folder.lower() == dst_folder.lower():
         return 0
     with imap_connection(account, password) as client:
+        _ensure_folder_exists(client, dst_folder)
         client.select_folder(src_folder)
         try:
             client.move(clean, dst_folder)
@@ -446,18 +508,21 @@ def bulk_move_messages(account, password: str, src_folder: str, uids: list[int],
 
 
 def bulk_delete_messages(account, password: str, folder_name: str, uids: list[int]) -> int:
-    """Tek IMAP bağlantısında çoklu UID'yi Trash'e taşı veya Trash içindeyse kalıcı sil."""
+    """Tek IMAP bağlantısında çoklu UID'yi sil.
+
+    Trash veya Spam/Junk klasöründeyse doğrudan kalıcı siler; diğer klasörlerden
+    Trash klasörüne taşır (Trash yoksa otomatik oluşturur).
+    """
     clean = [int(u) for u in uids if int(u) > 0]
     if not clean:
         return 0
-    is_trash = folder_name.lower() in ('trash', 'deleted', 'deleted items', 'inbox.trash')
-    if is_trash:
+    if is_trash_folder_name(folder_name) or is_spam_folder_name(folder_name):
         with imap_connection(account, password) as client:
             client.select_folder(folder_name)
             client.delete_messages(clean)
             client.expunge()
         return len(clean)
-    trash_folder = resolve_imap_folder(account, password, 'Trash')
+    trash_folder = resolve_imap_folder(account, password, 'Trash', create_if_missing=True)
     if trash_folder.lower() == folder_name.lower():
         with imap_connection(account, password) as client:
             client.select_folder(folder_name)
@@ -485,12 +550,44 @@ def sync_standard_folders(account, password: str, *, limit: int = 200) -> dict:
     return {'synced': results, 'errors': errors}
 
 
+def _extract_raw_rfc822(entry: dict | None) -> bytes:
+    if not isinstance(entry, dict):
+        return b''
+    for key in (b'BODY[]', b'RFC822', 'BODY[]', 'RFC822'):
+        val = entry.get(key)
+        if val:
+            return val if isinstance(val, (bytes, bytearray)) else str(val).encode('utf-8', errors='replace')
+    for key, val in entry.items():
+        if isinstance(key, bytes) and key.upper().startswith(b'BODY[') and val:
+            return val if isinstance(val, (bytes, bytearray)) else str(val).encode('utf-8', errors='replace')
+    return b''
+
+
+def _decode_part_bytes(payload: bytes, charset: str | None) -> str:
+    if not payload:
+        return ''
+    for enc in (charset, 'utf-8', 'windows-1254', 'iso-8859-9', 'latin-1'):
+        if not enc:
+            continue
+        try:
+            return payload.decode(enc)
+        except Exception:
+            continue
+    return payload.decode('utf-8', errors='replace')
+
+
 def fetch_message_body(account, password: str, folder_name: str, uid: int) -> dict:
-    """Bir mesajın HTML ve plain body'sini IMAP'tan getirir."""
+    """Bir mesajın HTML ve plain body'sini IMAP'tan getirir (klasör otomatik çözülür)."""
+    imap_folder = resolve_imap_folder(account, password, folder_name)
     with imap_connection(account, password) as client:
-        client.select_folder(folder_name)
-        data = client.fetch([uid], ['RFC822'])
-        raw = data.get(uid, {}).get(b'RFC822')
+        client.select_folder(imap_folder)
+        data = client.fetch([uid], ['BODY.PEEK[]'])
+        entry = data.get(uid) or data.get(int(uid)) or (next(iter(data.values())) if data else None)
+        raw = _extract_raw_rfc822(entry)
+        if not raw:
+            data2 = client.fetch([uid], ['RFC822'])
+            entry2 = data2.get(uid) or data2.get(int(uid)) or (next(iter(data2.values())) if data2 else None)
+            raw = _extract_raw_rfc822(entry2)
         if not raw:
             return {'html': '', 'plain': '', 'attachments': []}
 
@@ -501,10 +598,10 @@ def fetch_message_body(account, password: str, folder_name: str, uid: int) -> di
         attachments: list[dict] = []
 
         for part in msg.walk():
-            ctype = part.get_content_type()
+            ctype = (part.get_content_type() or '').lower()
             disposition = (part.get('Content-Disposition') or '').lower()
 
-            if 'attachment' in disposition or part.get_filename():
+            if 'attachment' in disposition or (part.get_filename() and ctype not in ('text/plain', 'text/html')):
                 filename = _decode_header(part.get_filename() or 'attachment')
                 payload = part.get_payload(decode=True) or b''
                 attachments.append({
@@ -518,20 +615,27 @@ def fetch_message_body(account, password: str, folder_name: str, uid: int) -> di
             if part.is_multipart():
                 continue
 
-            charset = part.get_content_charset() or 'utf-8'
-            try:
-                content = (part.get_payload(decode=True) or b'').decode(charset, errors='replace')
-            except Exception:
-                content = ''
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                raw_p = part.get_payload()
+                content = raw_p if isinstance(raw_p, str) else ''
+            else:
+                content = _decode_part_bytes(payload, part.get_content_charset())
 
             if ctype == 'text/html' and not html_body:
                 html_body = content
             elif ctype == 'text/plain' and not plain_body:
                 plain_body = content
 
+        if not html_body and not plain_body:
+            # Beklenmeyen MIME yapılarında (ör. text/enriched veya düz payload) son çare metin çıkarımı
+            raw_p = msg.get_payload(decode=True)
+            if isinstance(raw_p, (bytes, bytearray)):
+                plain_body = _decode_part_bytes(bytes(raw_p), msg.get_content_charset())
+
         from .sender import sender_info_from_message
 
-        is_inbound = folder_name.upper() == 'INBOX' or is_spam_folder_name(folder_name)
+        is_inbound = imap_folder.upper() == 'INBOX' or is_spam_folder_name(imap_folder)
         sender = sender_info_from_message(msg, account.email, is_inbound=is_inbound)
 
         return {
@@ -539,6 +643,7 @@ def fetch_message_body(account, password: str, folder_name: str, uid: int) -> di
             'plain': plain_body,
             'attachments': attachments,
             'sender': sender,
+            'folder': imap_folder,
         }
 
 
@@ -554,8 +659,14 @@ def set_flag(account, password: str, folder_name: str, uid: int, flag: str, *, a
 
 def move_message(account, password: str, folder_name: str, uid: int, target_folder: str) -> None:
     with imap_connection(account, password) as client:
+        _ensure_folder_exists(client, target_folder)
         client.select_folder(folder_name)
-        client.move([uid], target_folder)
+        try:
+            client.move([uid], target_folder)
+        except Exception:
+            client.copy([uid], target_folder)
+            client.delete_messages([uid])
+            client.expunge()
 
 
 def delete_message(account, password: str, folder_name: str, uid: int) -> None:
@@ -648,19 +759,26 @@ def fetch_attachment_by_index(
 
 
 def is_trash_folder_name(name: str) -> bool:
-    low = (name or '').lower()
+    low = (name or '').strip().lower()
+    if not low:
+        return False
+    tail = _folder_tail_key(low)
     for alias in FOLDER_ALIASES.get('trash', []):
-        if low == alias.lower() or low.endswith('/' + alias.lower()):
+        al = alias.lower()
+        if low == al or low.endswith('/' + al) or low.endswith('.' + al):
             return True
-    return low in ('trash', 'deleted messages', 'deleted', 'bin')
+    return tail in ('trash', 'deleted messages', 'deleted', 'bin')
 
 
 def trash_or_delete_message(account, password: str, folder_name: str, uid: int) -> str:
-    """Trash dışındaysa çöp kutusuna taşı; trash'teyse kalıcı sil."""
-    if is_trash_folder_name(folder_name):
+    """Trash veya Spam/Junk içindeyse kalıcı sil; diğer klasörlerden Çöp kutusuna taşı."""
+    if is_trash_folder_name(folder_name) or is_spam_folder_name(folder_name):
         delete_message(account, password, folder_name, uid)
         return 'deleted'
-    target = resolve_imap_folder(account, password, 'Trash')
+    target = resolve_imap_folder(account, password, 'Trash', create_if_missing=True)
+    if target.lower() == folder_name.lower():
+        delete_message(account, password, folder_name, uid)
+        return 'deleted'
     move_message(account, password, folder_name, uid, target)
     return 'trashed'
 

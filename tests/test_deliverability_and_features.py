@@ -97,6 +97,23 @@ class TestDeliverabilityAndSecurityFeatures(unittest.TestCase):
             )
         )
 
+    def test_imap_folder_resolution_and_body_extraction(self):
+        from webmail.imap_client import (
+            _extract_raw_rfc822,
+            _folder_tail_key,
+            is_spam_folder_name,
+            is_trash_folder_name,
+        )
+
+        self.assertEqual(_folder_tail_key('INBOX.Junk'), 'junk')
+        self.assertEqual(_folder_tail_key('INBOX/Trash'), 'trash')
+        self.assertTrue(is_spam_folder_name('INBOX.Junk'))
+        self.assertTrue(is_spam_folder_name('Spam'))
+        self.assertTrue(is_trash_folder_name('INBOX.Trash'))
+        self.assertTrue(is_trash_folder_name('Trash'))
+        self.assertEqual(_extract_raw_rfc822({b'BODY[]': b'From: a@b.com\r\n\r\nHi'}), b'From: a@b.com\r\n\r\nHi')
+        self.assertEqual(_extract_raw_rfc822({b'RFC822': b'Hello'}), b'Hello')
+
 
 if __name__ == '__main__':
     unittest.main()

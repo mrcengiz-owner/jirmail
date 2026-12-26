@@ -281,6 +281,14 @@ document.addEventListener('alpine:init', function() {
                 } catch (e) { /* ignore */ }
             },
 
+            mailFolderFor: function(mail) {
+                return (mail && mail.folder) ? mail.folder : this.imapFolder();
+            },
+
+            isPermanentDeleteFolder: function() {
+                return this.currentFolder === 'trash' || this.currentFolder === 'spam';
+            },
+
             moveMailToFolder: function(mail, targetFolder) {
                 if (!mail || mail.uid <= 0 || !targetFolder) return;
                 var self = this;
@@ -288,7 +296,7 @@ document.addEventListener('alpine:init', function() {
                 WmApi.json('/api/mail/messages/' + mail.uid + '/move', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ folder: self.imapFolder(), target: targetFolder })
+                    body: JSON.stringify({ folder: self.mailFolderFor(mail), target: targetFolder })
                 }).then(function(r) {
                     if (r.data && r.data.success) {
                         showToast('Klasöre taşındı', 'success');
@@ -301,6 +309,8 @@ document.addEventListener('alpine:init', function() {
                     } else {
                         showToast((r.data && r.data.message) || 'Taşınamadı', 'error');
                     }
+                }).catch(function() {
+                    showToast('Klasöre taşıma sırasında bağlantı hatası', 'error');
                 });
             },
 
@@ -337,27 +347,29 @@ document.addEventListener('alpine:init', function() {
 
             reportSpam: function(mail) {
                 if (!mail || mail.uid <= 0) return;
-                this._moveBulkAction([mail.uid], 'spam');
+                this._moveBulkAction([mail.uid], 'spam', this.mailFolderFor(mail));
             },
 
             notSpam: function(mail) {
                 if (!mail || mail.uid <= 0) return;
-                this._moveBulkAction([mail.uid], 'not_spam');
+                this._moveBulkAction([mail.uid], 'not_spam', this.mailFolderFor(mail));
             },
 
-            _moveBulkAction: function(uids, action) {
+            _moveBulkAction: function(uids, action, sourceFolder) {
                 var self = this;
                 WmApi.json('/api/mail/messages/bulk', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        folder: self.imapFolder(),
+                        folder: sourceFolder || self.imapFolder(),
                         uids: uids,
                         action: action
                     })
                 }).then(function(r) {
                     if (r.data && r.data.success) {
-                        var msg = action === 'spam' ? 'Spam klasörüne taşındı' : 'Gelen kutusuna taşındı';
+                        var msg = action === 'spam'
+                            ? 'Spam klasörüne taşındı'
+                            : (action === 'archive' ? 'Arşive taşındı' : 'Gelen kutusuna taşındı');
                         showToast(msg, 'success');
                         self.mails = self.mails.filter(function(m) {
                             return uids.indexOf(m.uid) < 0;
@@ -371,6 +383,8 @@ document.addEventListener('alpine:init', function() {
                     } else {
                         showToast((r.data && r.data.message) || 'İşlem başarısız', 'error');
                     }
+                }).catch(function() {
+                    showToast('İşlem sırasında sunucuya bağlanılamadı', 'error');
                 });
             },
 
@@ -446,6 +460,7 @@ document.addEventListener('alpine:init', function() {
                     var list = (r.data.messages || []).map(function(m) {
                         return {
                             uid: m.uid,
+                            folder: m.folder || self.imapFolder(),
                             from: m.from,
                             from_name: m.from_name,
                             from_addr: m.from_addr || m.from,
@@ -457,6 +472,7 @@ document.addEventListener('alpine:init', function() {
                             date: m.date,
                             body: '',
                             bodyLoaded: false,
+                            bodyError: '',
                             attachments: [],
                             unread: !m.is_seen,
                             starred: m.is_flagged,
@@ -526,18 +542,32 @@ document.addEventListener('alpine:init', function() {
                 self.composeOpen = false;
                 self.mobileView = 'detail';
                 if (!mail.bodyLoaded && mail.uid !== 0) {
+                    var targetFolder = self.mailFolderFor(mail);
+                    mail.bodyError = '';
                     WmApi.json('/api/mail/messages/' + mail.uid + '/body?folder=' +
-                        encodeURIComponent(self.imapFolder()))
+                        encodeURIComponent(targetFolder))
                         .then(function(r) {
                             if (r.data && r.data.success) {
-                                mail.body = r.data.html || '<pre>' + self.escapeHtml(r.data.plain || '') + '</pre>';
+                                var htmlVal = r.data.html || '';
+                                var plainVal = r.data.plain || '';
+                                mail.body = htmlVal || (plainVal ? ('<pre style="white-space:pre-wrap;font-family:inherit;margin:0;">' + self.escapeHtml(plainVal) + '</pre>') : '');
                                 mail.attachments = r.data.attachments || [];
                                 mail.bounceReport = r.data.bounce_report || null;
                                 mail.bounceSummary = r.data.bounce_summary || self.parseBounceSummary(mail);
+                                mail.bodyError = '';
                                 mail.bodyLoaded = true;
                                 self.bounceRawOpen = false;
                                 self.diagResult = null;
+                            } else {
+                                mail.bodyError = (r.data && r.data.message) || 'İleti içeriği yüklenemedi.';
+                                mail.bodyLoaded = true;
+                                showToast(mail.bodyError, 'error');
                             }
+                        })
+                        .catch(function() {
+                            mail.bodyError = 'Sunucuya bağlanılamadı — sayfayı yenileyip tekrar deneyin.';
+                            mail.bodyLoaded = true;
+                            showToast(mail.bodyError, 'error');
                         });
                 }
                 if (mail.unread && mail.uid > 0) {
@@ -546,8 +576,8 @@ document.addEventListener('alpine:init', function() {
                     WmApi.json('/api/mail/messages/' + mail.uid + '/flags', {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ folder: self.imapFolder(), seen: true })
-                    });
+                        body: JSON.stringify({ folder: self.mailFolderFor(mail), seen: true })
+                    }).catch(function() { /* ignore */ });
                 }
             },
 
@@ -568,13 +598,15 @@ document.addEventListener('alpine:init', function() {
                         return;
                     }
                     WmApi.json('/api/mail/messages/' + mail.uid + '/body?folder=' +
-                        encodeURIComponent(self.imapFolder()))
+                        encodeURIComponent(self.mailFolderFor(mail)))
                         .then(function(r) {
                             if (r.data && r.data.success) {
-                                mail.body = r.data.html || '<pre>' + self.escapeHtml(r.data.plain || '') + '</pre>';
+                                var htmlVal = r.data.html || '';
+                                var plainVal = r.data.plain || '';
+                                mail.body = htmlVal || (plainVal ? ('<pre style="white-space:pre-wrap;font-family:inherit;margin:0;">' + self.escapeHtml(plainVal) + '</pre>') : '');
                                 mail.attachments = r.data.attachments || [];
                                 mail.bodyLoaded = true;
-                                resolve(self.htmlToPlainText(mail.body) || String(r.data.plain || '').trim());
+                                resolve(self.htmlToPlainText(mail.body) || String(plainVal).trim());
                             } else {
                                 resolve('');
                             }
@@ -805,49 +837,82 @@ document.addEventListener('alpine:init', function() {
 
             bulkAction: function(action) {
                 var self = this;
-                var uids = self.selectedIds.filter(function(u) { return u > 0; });
-                if (!uids.length) return;
+                var allSelectedUids = self.selectedIds.slice();
+                if (!allSelectedUids.length) return;
+
                 if (action === 'delete') {
-                    var msg = self.isTrashFolder()
-                        ? uids.length + ' mesaj kalıcı olarak silinsin mi?'
-                        : uids.length + ' mesaj çöp kutusuna taşınsın mı?';
+                    var msg = self.isPermanentDeleteFolder()
+                        ? allSelectedUids.length + ' mesaj kalıcı olarak silinsin mi?'
+                        : allSelectedUids.length + ' mesaj çöp kutusuna taşınsın mı?';
                     if (!confirm(msg)) return;
                 }
-                if (action === 'spam' && !confirm(uids.length + ' mesaj spam olarak işaretlensin mi?')) return;
-                WmApi.json('/api/mail/messages/bulk', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        folder: self.imapFolder(),
-                        uids: uids,
-                        action: action
-                    })
-                }).then(function(r) {
-                    if (r.data.success) {
-                        showToast('İşlem tamamlandı', 'success');
+                if (action === 'spam' && !confirm(allSelectedUids.length + ' mesaj spam olarak işaretlensin mi?')) return;
+
+                var negUids = allSelectedUids.filter(function(u) { return u < 0; });
+                var uids = allSelectedUids.filter(function(u) { return u > 0; });
+
+                var runNegDeletes = (action === 'delete' && negUids.length)
+                    ? Promise.all(negUids.map(function(u) {
+                        return WmApi.json('/api/mail/messages/' + u + '?folder=' + encodeURIComponent(self.imapFolder()), { method: 'DELETE' });
+                    }))
+                    : Promise.resolve([]);
+
+                var runImapBulk = uids.length
+                    ? (function() {
+                        var byFolder = {};
+                        uids.forEach(function(u) {
+                            var m = self.mails.find(function(x) { return x.uid === u; });
+                            var f = self.mailFolderFor(m);
+                            if (!byFolder[f]) byFolder[f] = [];
+                            byFolder[f].push(u);
+                        });
+                        var calls = Object.keys(byFolder).map(function(f) {
+                            return WmApi.json('/api/mail/messages/bulk', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    folder: f,
+                                    uids: byFolder[f],
+                                    action: action
+                                })
+                            });
+                        });
+                        return Promise.all(calls).then(function(arr) {
+                            var failed = arr.find(function(x) { return !x || !x.data || !x.data.success; });
+                            return failed || arr[0] || { ok: true, data: { success: true } };
+                        });
+                    })()
+                    : Promise.resolve({ ok: true, data: { success: true } });
+
+                Promise.all([runNegDeletes, runImapBulk]).then(function(results) {
+                    var r = results[1];
+                    if (r && r.data && r.data.success) {
+                        showToast(action === 'delete' && self.isPermanentDeleteFolder() ? 'Kalıcı olarak silindi' : 'İşlem tamamlandı', 'success');
                         if (action === 'delete' || action === 'spam' || action === 'not_spam' || action === 'archive') {
                             self.mails = self.mails.filter(function(m) {
-                                return uids.indexOf(m.uid) < 0;
+                                return allSelectedUids.indexOf(m.uid) < 0;
                             });
                         } else if (action === 'seen') {
                             self.mails.forEach(function(m) {
-                                if (uids.indexOf(m.uid) >= 0) m.unread = false;
+                                if (allSelectedUids.indexOf(m.uid) >= 0) m.unread = false;
                             });
                         } else if (action === 'unseen') {
                             self.mails.forEach(function(m) {
-                                if (uids.indexOf(m.uid) >= 0) m.unread = true;
+                                if (allSelectedUids.indexOf(m.uid) >= 0) m.unread = true;
                             });
                         }
                         self.clearSelection();
-                        if (self.selectedMail && uids.indexOf(self.selectedMail.uid) >= 0 &&
+                        if (self.selectedMail && allSelectedUids.indexOf(self.selectedMail.uid) >= 0 &&
                             (action === 'delete' || action === 'spam' || action === 'not_spam' || action === 'archive')) {
                             self.selectedMail = null;
                             self.mobileView = 'list';
                         }
                         self.loadSpamUnread();
                     } else {
-                        showToast(r.data.message || 'Hata', 'error');
+                        showToast((r && r.data && r.data.message) || 'İşlem başarısız oldu', 'error');
                     }
+                }).catch(function() {
+                    showToast('İşlem sırasında sunucuya bağlanılamadı', 'error');
                 });
             },
 
@@ -867,37 +932,49 @@ document.addEventListener('alpine:init', function() {
             },
 
             toggleStar: function(mail) {
-                if (!mail || !mail.uid) return;
+                if (!mail || !mail.uid || mail.uid < 0) return;
                 var self = this;
                 var next = !mail.starred;
                 mail.starred = next;
                 WmApi.json('/api/mail/messages/' + mail.uid + '/flags', {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ folder: self.imapFolder(), flagged: next })
+                    body: JSON.stringify({ folder: self.mailFolderFor(mail), flagged: next })
                 }).then(function(r) {
-                    if (!r.data.success) mail.starred = !next;
+                    if (!r.data || !r.data.success) mail.starred = !next;
+                }).catch(function() {
+                    mail.starred = !next;
                 });
             },
 
             deleteMail: function(mail) {
                 if (!mail || !mail.uid) return;
                 var self = this;
-                var msg = self.isTrashFolder()
+                var perm = self.isPermanentDeleteFolder() || mail.uid < 0;
+                var msg = perm
                     ? 'Bu mesaj kalıcı olarak silinsin mi?'
                     : 'Bu mesaj çöp kutusuna taşınsın mı?';
                 if (!confirm(msg)) return;
+                var targetFolder = self.mailFolderFor(mail);
                 WmApi.json('/api/mail/messages/' + mail.uid + '?folder=' +
-                    encodeURIComponent(self.imapFolder()), { method: 'DELETE' })
+                    encodeURIComponent(targetFolder), { method: 'DELETE' })
                     .then(function(r) {
-                        if (r.data.success) {
-                            showToast(self.isTrashFolder() ? 'Mesaj silindi' : 'Çöp kutusuna taşındı', 'success');
+                        if (r.data && r.data.success) {
+                            var permanentDone = r.data.action === 'deleted' || perm;
+                            showToast(permanentDone ? 'Mesaj kalıcı olarak silindi' : 'Çöp kutusuna taşındı', 'success');
                             self.mails = self.mails.filter(function(m) { return m.uid !== mail.uid; });
-                            self.selectedMail = null;
-                            self.mobileView = 'list';
+                            self.selectedIds = self.selectedIds.filter(function(u) { return u !== mail.uid; });
+                            if (self.selectedMail && self.selectedMail.uid === mail.uid) {
+                                self.selectedMail = null;
+                                self.mobileView = 'list';
+                            }
+                            self.loadSpamUnread();
                         } else {
-                            showToast(r.data.message || 'Silinemedi', 'error');
+                            showToast((r.data && r.data.message) || 'Silinemedi', 'error');
                         }
+                    })
+                    .catch(function() {
+                        showToast('Silme sırasında sunucuya bağlanılamadı', 'error');
                     });
             },
 
@@ -2144,9 +2221,9 @@ document.addEventListener('alpine:init', function() {
                 WmApi.json('/api/mail/messages/' + mail.uid + '/move', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ folder: self.imapFolder(), target: 'Archive' })
+                    body: JSON.stringify({ folder: self.mailFolderFor(mail), target: 'Archive' })
                 }).then(function(r) {
-                    if (r.data.success) {
+                    if (r.data && r.data.success) {
                         showToast('Arşive taşındı', 'success');
                         self.mails = self.mails.filter(function(m) { return m.uid !== mail.uid; });
                         if (self.selectedMail && self.selectedMail.uid === mail.uid) {
@@ -2154,8 +2231,10 @@ document.addEventListener('alpine:init', function() {
                             self.mobileView = 'list';
                         }
                     } else {
-                        showToast(r.data.message || 'Arşivlenemedi', 'error');
+                        showToast((r.data && r.data.message) || 'Arşivlenemedi', 'error');
                     }
+                }).catch(function() {
+                    showToast('Arşivleme sırasında bağlantı hatası', 'error');
                 });
             },
 

@@ -286,7 +286,7 @@
                   </div>
                   <div class="wm-mail-body-empty" x-show="selectedMail.bodyLoaded && !hasMailBody(selectedMail)">
                     <span class="material-symbols-outlined">draft</span>
-                    <p>Bu iletinin görüntülenecek metin içeriği yok.</p>
+                    <p x-text="selectedMail.bodyError || 'Bu iletinin görüntülenecek metin içeriği yok.'"></p>
                   </div>
                   <div class="wm-mail-body"
                        x-show="!isBodyLoading(selectedMail) && hasMailBody(selectedMail)"
@@ -553,7 +553,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script src="{% url 'webmail:asset' asset_path='js/webmail/mail-app.js' %}?v=20261226a"></script>
+<script src="{% url 'webmail:asset' asset_path='js/webmail/mail-app.js' %}?v=20261226b"></script>
 {% endblock %}
 
 {% block shell_overlay %}

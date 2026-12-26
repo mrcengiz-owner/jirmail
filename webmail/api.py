@@ -116,6 +116,7 @@ def _message_to_api(m: MailMessageCache, account: MailAccount, folder: str) -> d
     norm_subj = _re.sub(r'^(?:(?:re|fwd|fw|ynt|ilt)\s*:\s*)+', '', (m.subject or '').strip(), flags=_re.I).lower()
     return {
         'uid': m.uid,
+        'folder': m.folder.name if getattr(m, 'folder', None) else folder,
         'subject': m.subject,
         'thread_key': norm_subj[:120] or f'uid-{m.uid}',
         'from': sender.get('display') or m.from_addr,
@@ -406,10 +407,13 @@ def message_body(request: HttpRequest, uid: int, folder: str = 'INBOX'):
         }
 
     try:
-        result = fetch_message_body(account, password, folder, uid)
+        imap_folder = resolve_imap_folder(account, password, folder)
+        result = fetch_message_body(account, password, imap_folder, uid)
         sender = result.get('sender') or {}
         # Cache güncelle (sonraki liste görünümü için)
-        folder_obj = _find_folder_row(account, folder)
+        folder_obj = _find_folder_row(account, folder) or MailFolder.objects.filter(
+            account=account, name=imap_folder
+        ).first()
         if folder_obj and sender:
             try:
                 MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(
@@ -422,7 +426,7 @@ def message_body(request: HttpRequest, uid: int, folder: str = 'INBOX'):
                     from_addr=sender.get('from_email', '')[:500],
                     from_name=(sender.get('from_name') or '')[:255],
                 )
-        out = {'success': True, 'folder': folder, 'uid': uid, **result}
+        out = {'success': True, 'folder': imap_folder, 'uid': uid, **result}
         try:
             from webmail.send_validation import parse_bounce_report
 
@@ -605,14 +609,19 @@ def patch_flags(request: HttpRequest, uid: int, data: FlagPatchSchema):
     account, password = _get_account_and_password(request)
     if not account:
         return {'success': False, 'message': 'Oturum yok'}
+    if uid < 0:
+        return {'success': True}
 
     try:
+        imap_folder = resolve_imap_folder(account, password, data.folder)
         if data.seen is not None:
-            set_flag(account, password, data.folder, uid, '\\Seen', add=data.seen)
+            set_flag(account, password, imap_folder, uid, '\\Seen', add=data.seen)
         if data.flagged is not None:
-            set_flag(account, password, data.folder, uid, '\\Flagged', add=data.flagged)
+            set_flag(account, password, imap_folder, uid, '\\Flagged', add=data.flagged)
 
-        folder_obj = MailFolder.objects.filter(account=account, name=data.folder).first()
+        folder_obj = _find_folder_row(account, data.folder) or MailFolder.objects.filter(
+            account=account, name=imap_folder
+        ).first()
         if folder_obj:
             msg = MailMessageCache.objects.filter(folder=folder_obj, uid=uid).first()
             if msg:
@@ -639,11 +648,16 @@ def move(request: HttpRequest, uid: int, data: MoveSchema):
 
     try:
         src = resolve_imap_folder(account, password, data.folder)
-        target = resolve_imap_folder(account, password, data.target)
+        target = resolve_imap_folder(account, password, data.target, create_if_missing=True)
         move_message(account, password, src, uid, target)
-        folder_obj = _find_folder_row(account, data.folder) or MailFolder.objects.filter(account=account, name=src).first()
-        if folder_obj:
-            MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
+        folder_ids = list(
+            MailFolder.objects.filter(account=account, name__in=[data.folder, src]).values_list('id', flat=True)
+        )
+        found = _find_folder_row(account, data.folder)
+        if found and found.id not in folder_ids:
+            folder_ids.append(found.id)
+        if folder_ids:
+            MailMessageCache.objects.filter(folder_id__in=folder_ids, uid=uid).update(is_deleted=True)
         return {'success': True}
     except Exception as exc:
         return {'success': False, 'message': str(exc)}
@@ -695,12 +709,12 @@ def bulk_messages(request: HttpRequest, data: BulkActionSchema):
             if folder_obj:
                 MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
         elif data.action == 'archive':
-            target = resolve_imap_folder(account, password, 'Archive')
+            target = resolve_imap_folder(account, password, 'Archive', create_if_missing=True)
             ok = bulk_move_messages(account, password, imap_folder, clean_uids, target)
             if folder_obj:
                 MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
         elif data.action == 'spam':
-            target = resolve_imap_folder(account, password, 'Junk')
+            target = resolve_imap_folder(account, password, 'Junk', create_if_missing=True)
             ok = bulk_move_messages(account, password, imap_folder, clean_uids, target)
             if folder_obj:
                 MailMessageCache.objects.filter(folder=folder_obj, uid__in=clean_uids).update(is_deleted=True)
@@ -854,12 +868,21 @@ def delete(request: HttpRequest, uid: int, folder: str = 'INBOX'):
     if not account:
         return {'success': False, 'message': 'Oturum yok'}
 
+    if uid < 0:
+        deleted, _ = MailOutboundLog.objects.filter(account=account, id=-uid).delete()
+        return {'success': bool(deleted), 'action': 'deleted', 'message': '' if deleted else 'Kayıt bulunamadı'}
+
     try:
         imap_folder = resolve_imap_folder(account, password, folder)
         result = trash_or_delete_message(account, password, imap_folder, uid)
-        folder_obj = MailFolder.objects.filter(account=account, name=imap_folder).first()
-        if folder_obj:
-            MailMessageCache.objects.filter(folder=folder_obj, uid=uid).update(is_deleted=True)
+        folder_ids = list(
+            MailFolder.objects.filter(account=account, name__in=[folder, imap_folder]).values_list('id', flat=True)
+        )
+        found = _find_folder_row(account, folder)
+        if found and found.id not in folder_ids:
+            folder_ids.append(found.id)
+        if folder_ids:
+            MailMessageCache.objects.filter(folder_id__in=folder_ids, uid=uid).update(is_deleted=True)
         return {'success': True, 'action': result}
     except Exception as exc:
         return {'success': False, 'message': str(exc)}
@@ -877,7 +900,8 @@ def sync(request: HttpRequest, data: SyncSchema):
         return {'success': False, 'message': 'Oturum yok'}
 
     try:
-        result = sync_folder_metadata(account, password, data.folder, limit=data.limit)
+        imap_folder = resolve_imap_folder(account, password, data.folder)
+        result = sync_folder_metadata(account, password, imap_folder, limit=data.limit)
         return {'success': True, **result}
     except Exception as exc:
         return {'success': False, 'message': str(exc)}
