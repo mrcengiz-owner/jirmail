@@ -3,7 +3,7 @@ FROM python:3.12-slim
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev gcc curl postgresql-client \
+    libpq-dev gcc curl postgresql-client gosu \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -24,7 +24,6 @@ RUN SECRET_KEY=build-collectstatic-only DEBUG=False python manage.py collectstat
     && chown -R 5000:5000 /app/staticfiles \
     && test -f /app/staticfiles/css/webmail-app.css || test -f /app/static/css/webmail-app.css
 
-USER 5000:5000
-
+# Not: Entrypoint mevcut Docker volume izinlerini (5000:5000) düzelttikten sonra gosu ile non-root vmail'e düşer.
 ENTRYPOINT ["./docker-entrypoint.sh"]
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--worker-class", "gthread", "--workers", "4", "--threads", "8", "--timeout", "300", "config.wsgi:application"]

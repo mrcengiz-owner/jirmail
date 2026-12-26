@@ -7,7 +7,7 @@ RUN apt-get update \
         postgresql-client gettext-base ca-certificates opendkim opendkim-tools \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/opendkim/keys /run/opendkim \
-    && chown -R opendkim:opendkim /etc/opendkim /run/opendkim
+    && (chown -R opendkim:opendkim /etc/opendkim /run/opendkim 2>/dev/null || true)
 
 COPY docker-init.d/ /docker-init.d/
 COPY pgsql-virtual-mailboxes.cf.tpl pgsql-virtual-domains.cf.tpl /usr/share/jir-mail/postfix-templates/

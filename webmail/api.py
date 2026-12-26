@@ -12,6 +12,7 @@ Endpoint'ler:
     POST   /api/mail/sync-all                      INBOX + Spam + Sent + Drafts + Trash sync
     GET    /api/mail/stream                        SSE yeni mail push
 """
+import os
 from typing import Optional
 
 from django.db import models

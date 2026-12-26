@@ -1,6 +1,17 @@
 #!/bin/bash
 set -e
 
+# Mevcut sunucu volume'ları önceki deploy'larda root:root ile oluşmuş olabilir.
+# Root iken yalnızca gerekli volume/dizin izinlerini 5000:5000 (vmail) yapıp gosu ile yetki düşür.
+if [ "$(id -u)" = "0" ] && command -v gosu >/dev/null 2>&1; then
+    mkdir -p /app/staticfiles /app/media /app/backups /etc/jir-mail/tls /var/mail/vhosts
+    chown -R 5000:5000 /app/staticfiles /app/media /app/backups /etc/jir-mail/tls 2>/dev/null || true
+    chown 5000:5000 /var/mail /var/mail/vhosts 2>/dev/null || true
+    find /var/mail/vhosts -maxdepth 2 -user root -exec chown 5000:5000 {} + 2>/dev/null || true
+    chown 5000:5000 /tmp/.jir-installed /tmp/jir-post-deploy.log 2>/dev/null || true
+    exec gosu 5000:5000 "$0" "$@"
+fi
+
 # Cache flag'leri /tmp altında — /app/config Django code klasörü, volume olamaz.
 INSTALLED_FLAG="/tmp/.jir-installed"
 POST_DEPLOY_LOG="${JIR_POST_DEPLOY_LOG:-/tmp/jir-post-deploy.log}"
